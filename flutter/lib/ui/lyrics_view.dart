@@ -451,6 +451,10 @@ class _LyricsListBody extends StatelessWidget {
       fontVariations: active
           ? FusionTypography.semiBold
           : FusionTypography.regular,
+      // Only the current line carries the soft outline: it reinforces the
+      // active line on bright covers without dimming the rest of the lyrics,
+      // which the surface contrast test holds to >= 4.5:1.
+      shadows: active ? textShadow : null,
     );
     final content = active && line.hasWords
         ? _WordKaraokeLine(

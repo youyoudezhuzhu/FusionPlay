@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches the player's dark fallback so the launch window never flashes
+         white before the first Flutter frame. -->
+    <color name="launch_background">#101316</color>
+</resources>

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -16,6 +17,23 @@ import 'lyrics_view.dart';
 import 'remote_focus.dart';
 import 'rounded_progress_bar.dart';
 import 'vector_icon.dart';
+
+/// Hover tooltips help pointer users on desktop and in the fnOS web player;
+/// phones and Android TV have no pointer, so they stay free of tooltip
+/// long-press quirks.
+bool get _showDesktopTooltips =>
+    kIsWeb ||
+    defaultTargetPlatform == TargetPlatform.windows ||
+    defaultTargetPlatform == TargetPlatform.macOS ||
+    defaultTargetPlatform == TargetPlatform.linux;
+
+Widget _tooltip(String message, Widget child) => _showDesktopTooltips
+    ? Tooltip(
+        message: message,
+        waitDuration: const Duration(milliseconds: 600),
+        child: child,
+      )
+    : child;
 
 class _AirPlayTitleCapture {
   const _AirPlayTitleCapture(this.text);
@@ -105,6 +123,7 @@ class _PlayerViewState extends State<PlayerView> {
   final FocusNode _playPauseFocus = FocusNode(debugLabel: 'player-play-pause');
   final FocusNode _nextFocus = FocusNode(debugLabel: 'player-next');
   final FocusNode _fallbackVolumeFocus = FocusNode(debugLabel: 'player-volume');
+  final FocusNode _muteFocus = FocusNode(debugLabel: 'player-mute');
   final ValueNotifier<bool> _previousPressed = ValueNotifier(false);
   final ValueNotifier<bool> _playPausePressed = ValueNotifier(false);
   final ValueNotifier<bool> _nextPressed = ValueNotifier(false);
@@ -586,6 +605,7 @@ class _PlayerViewState extends State<PlayerView> {
     _playPauseFocus.dispose();
     _nextFocus.dispose();
     _fallbackVolumeFocus.dispose();
+    _muteFocus.dispose();
     _previousPressed.dispose();
     _playPausePressed.dispose();
     _nextPressed.dispose();
@@ -794,7 +814,10 @@ class _PlayerViewState extends State<PlayerView> {
       final gap = widths.gap;
       final leftWidth = widths.left;
       final rightWidth = widths.right;
-      final activeFont = (rightWidth * .038).clamp(21.0, 42.0).toDouble();
+      // Lyrics grow with the stage: .042 (was .038) plus a 48 cap gives wide
+      // TV/desktop windows a more legible current line without changing the
+      // common 980x420 size, where the 21 floor still wins.
+      final activeFont = (rightWidth * .042).clamp(21.0, 48.0).toDouble();
       return Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 20, 10),
         child: Center(
@@ -912,14 +935,58 @@ class _PlayerViewState extends State<PlayerView> {
           padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 10),
           child: Row(
             children: [
-              InkResponse(
-                key: const ValueKey('volume-mute-button'),
-                onTap: widget.volumeEnabled ? _toggleMute : null,
-                radius: 16,
-                child: Icon(
-                  icon,
-                  size: compact ? 16 : 18,
-                  color: FusionGlassColors.supportingText,
+              _tooltip(
+                percent == 0 ? '取消静音' : '静音',
+                RemoteFocusFrame(
+                  enabled: widget.volumeEnabled,
+                  focusNode: _muteFocus,
+                  onActivate: widget.volumeEnabled ? _toggleMute : null,
+                  borderColor: Colors.white,
+                  shape: const G2ContinuousBorder(radius: 999),
+                  shortcuts: <ShortcutActivator, Intent>{
+                    const SingleActivator(LogicalKeyboardKey.arrowRight):
+                        const DirectionalFocusIntent(TraversalDirection.right),
+                    const SingleActivator(LogicalKeyboardKey.arrowUp):
+                        const DirectionalFocusIntent(TraversalDirection.up),
+                  },
+                  actions: <Type, Action<Intent>>{
+                    DirectionalFocusIntent:
+                        CallbackAction<DirectionalFocusIntent>(
+                          onInvoke: (intent) {
+                            switch (intent.direction) {
+                              case TraversalDirection.right:
+                                _volumeFocus.requestFocus();
+                              case TraversalDirection.up:
+                                if (_playEnabled) {
+                                  _playPauseFocus.requestFocus();
+                                }
+                              default:
+                                break;
+                            }
+                            return null;
+                          },
+                        ),
+                  },
+                  child: Semantics(
+                    label: percent == 0 ? '取消静音' : '静音',
+                    button: true,
+                    child: SizedBox(
+                      key: const ValueKey('volume-mute-button'),
+                      width: compact ? 28 : 32,
+                      height: height,
+                      child: InkResponse(
+                        onTap: widget.volumeEnabled ? _toggleMute : null,
+                        radius: height / 2,
+                        child: Center(
+                          child: Icon(
+                            icon,
+                            size: compact ? 16 : 18,
+                            color: FusionGlassColors.supportingText,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(width: 4),
@@ -933,6 +1000,9 @@ class _PlayerViewState extends State<PlayerView> {
                   onChangeCancel: () => setState(() => _volumeDrag = null),
                   focusNode: _volumeFocus,
                   upFocusNode: _playEnabled ? _playPauseFocus : null,
+                  downFocusNode: widget.volumeEnabled ? _muteFocus : null,
+                  semanticsLabel: '音量',
+                  semanticsValue: '$percent%',
                   focusBorderColor: Colors.white,
                   activeColor: Colors.white.withValues(alpha: .82),
                   inactiveColor: FusionGlassColors.inactiveRail,
@@ -944,7 +1014,7 @@ class _PlayerViewState extends State<PlayerView> {
               Text(
                 '$percent',
                 style: TextStyle(
-                  fontSize: compact ? 9 : 10,
+                  fontSize: compact ? 11.5 : 12,
                   color: FusionGlassColors.supportingText,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
@@ -1102,6 +1172,7 @@ class _PlayerViewState extends State<PlayerView> {
               icon: _lyricsVisible
                   ? Icons.subtitles_rounded
                   : Icons.subtitles_off_rounded,
+              semanticLabel: _lyricsVisible ? '隐藏歌词' : '显示歌词',
               onTap: _toggleLyricsVisibility,
               upFocusNode: null,
               leftFocusNode: null,
@@ -1115,6 +1186,7 @@ class _PlayerViewState extends State<PlayerView> {
                 key: const ValueKey('playback-menu-button'),
                 focusNode: _menuFocus,
                 icon: Icons.more_horiz_rounded,
+                semanticLabel: '更多',
                 onTap: widget.onOpenMenu,
                 menuKey: widget.menuButtonKey,
                 autofocus: true,
@@ -1141,7 +1213,7 @@ class _PlayerViewState extends State<PlayerView> {
     );
     final progress = duration > 0 ? position / duration : 0.0;
     const trackHeight = RoundedProgressBar.hitHeight;
-    const labelFont = 10.5;
+    const labelFont = 12.0;
     final volumeHeight = compact
         ? (MediaQuery.sizeOf(context).height < 500 ? 28.0 : 30.0)
         : 40.0;
@@ -1167,6 +1239,11 @@ class _PlayerViewState extends State<PlayerView> {
                 enabled: duration > 0,
                 seekEnabled: _seekable,
                 showThumb: false,
+                revealThumbOnHover: true,
+                semanticsLabel: '播放进度',
+                semanticsValue: duration > 0
+                    ? '${_formatDuration(position)} / ${_formatDuration(duration)}'
+                    : _formatDuration(position),
                 onChangeCancel: () => setState(() {
                   seeking = false;
                   seekPositionMs = null;
@@ -1261,6 +1338,7 @@ class _PlayerViewState extends State<PlayerView> {
             key: const ValueKey('playback-previous-button'),
             focusNode: _previousFocus,
             icon: FusionIcons.previous,
+            semanticLabel: '上一首',
             onTap: _previousEnabled
                 ? () => _changeTrack(
                     PlaybackCommand.previous,
@@ -1287,6 +1365,7 @@ class _PlayerViewState extends State<PlayerView> {
             key: const ValueKey('playback-next-button'),
             focusNode: _nextFocus,
             icon: FusionIcons.next,
+            semanticLabel: '下一首',
             onTap: _nextEnabled
                 ? () => _changeTrack(
                     PlaybackCommand.next,
@@ -1309,6 +1388,7 @@ class _PlayerViewState extends State<PlayerView> {
     required Key key,
     required FocusNode focusNode,
     required String icon,
+    required String semanticLabel,
     required VoidCallback? onTap,
     FocusNode? leftFocusNode,
     FocusNode? rightFocusNode,
@@ -1318,66 +1398,79 @@ class _PlayerViewState extends State<PlayerView> {
   }) {
     final tv = MediaQuery.sizeOf(context).width >= 1500;
     final size = compact ? 34.0 : (tv ? 56.0 : 44.0);
-    return AnimatedPressScale(
-      key: key,
-      enabled: onTap != null,
-      externalPressed: focusNode == _previousFocus
-          ? _previousPressed
-          : _nextPressed,
-      child: RemoteFocusFrame(
-        focusNode: focusNode,
+    // Compact phones shrink the glass to 34, but the tappable box never drops
+    // below the 44 dp minimum.
+    final hitSize = math.max(size, 44.0);
+    return _tooltip(
+      semanticLabel,
+      AnimatedPressScale(
+        key: key,
         enabled: onTap != null,
-        onActivate: onTap,
-        borderColor: Colors.white,
-        shape: const CircleBorder(),
-        shortcuts: <ShortcutActivator, Intent>{
-          if (leftFocusNode != null)
-            const SingleActivator(LogicalKeyboardKey.arrowLeft):
-                const DirectionalFocusIntent(TraversalDirection.left),
-          if (rightFocusNode != null)
-            const SingleActivator(LogicalKeyboardKey.arrowRight):
-                const DirectionalFocusIntent(TraversalDirection.right),
-          if (upFocusNode != null)
-            const SingleActivator(LogicalKeyboardKey.arrowUp):
-                const DirectionalFocusIntent(TraversalDirection.up),
-          if (downFocusNode != null)
-            const SingleActivator(LogicalKeyboardKey.arrowDown):
-                const DirectionalFocusIntent(TraversalDirection.down),
-        },
-        actions: <Type, Action<Intent>>{
-          DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
-            onInvoke: (intent) {
-              switch (intent.direction) {
-                case TraversalDirection.left:
-                  leftFocusNode?.requestFocus();
-                case TraversalDirection.right:
-                  rightFocusNode?.requestFocus();
-                case TraversalDirection.up:
-                  upFocusNode?.requestFocus();
-                case TraversalDirection.down:
-                  downFocusNode?.requestFocus();
-              }
-              return null;
-            },
-          ),
-        },
-        child: SizedBox.square(
-          dimension: size,
-          child: FrostedGlass(
-            borderRadius: 999,
-            child: Material(
-              color: Colors.transparent,
-              shape: const CircleBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: InkResponse(
-                onTap: onTap,
-                radius: size / 2,
-                child: Center(
-                  child: FusionVectorIcon(
-                    icon,
-                    size: compact ? 18 : 22,
-                    color: Colors.white.withValues(
-                      alpha: onTap == null ? .48 : .9,
+        externalPressed: focusNode == _previousFocus
+            ? _previousPressed
+            : _nextPressed,
+        child: RemoteFocusFrame(
+          focusNode: focusNode,
+          enabled: onTap != null,
+          onActivate: onTap,
+          borderColor: Colors.white,
+          shape: const CircleBorder(),
+          shortcuts: <ShortcutActivator, Intent>{
+            if (leftFocusNode != null)
+              const SingleActivator(LogicalKeyboardKey.arrowLeft):
+                  const DirectionalFocusIntent(TraversalDirection.left),
+            if (rightFocusNode != null)
+              const SingleActivator(LogicalKeyboardKey.arrowRight):
+                  const DirectionalFocusIntent(TraversalDirection.right),
+            if (upFocusNode != null)
+              const SingleActivator(LogicalKeyboardKey.arrowUp):
+                  const DirectionalFocusIntent(TraversalDirection.up),
+            if (downFocusNode != null)
+              const SingleActivator(LogicalKeyboardKey.arrowDown):
+                  const DirectionalFocusIntent(TraversalDirection.down),
+          },
+          actions: <Type, Action<Intent>>{
+            DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
+              onInvoke: (intent) {
+                switch (intent.direction) {
+                  case TraversalDirection.left:
+                    leftFocusNode?.requestFocus();
+                  case TraversalDirection.right:
+                    rightFocusNode?.requestFocus();
+                  case TraversalDirection.up:
+                    upFocusNode?.requestFocus();
+                  case TraversalDirection.down:
+                    downFocusNode?.requestFocus();
+                }
+                return null;
+              },
+            ),
+          },
+          child: Semantics(
+            label: semanticLabel,
+            button: true,
+            child: SizedBox.square(
+              dimension: hitSize,
+              child: Material(
+                color: Colors.transparent,
+                child: InkResponse(
+                  onTap: onTap,
+                  radius: hitSize / 2,
+                  child: Center(
+                    child: SizedBox.square(
+                      dimension: size,
+                      child: FrostedGlass(
+                        borderRadius: 999,
+                        child: Center(
+                          child: FusionVectorIcon(
+                            icon,
+                            size: compact ? 18 : 22,
+                            color: Colors.white.withValues(
+                              alpha: onTap == null ? .48 : .9,
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1417,6 +1510,7 @@ class _PlayerViewState extends State<PlayerView> {
     required Key key,
     required FocusNode focusNode,
     required IconData icon,
+    required String semanticLabel,
     required VoidCallback? onTap,
     GlobalKey? menuKey,
     FocusNode? downFocusNode,
@@ -1425,54 +1519,73 @@ class _PlayerViewState extends State<PlayerView> {
     FocusNode? rightFocusNode,
     bool autofocus = false,
   }) {
-    final button = RemoteFocusFrame(
-      autofocus: autofocus,
-      focusNode: focusNode,
-      onActivate: onTap,
-      borderColor: Colors.white,
-      shape: const CircleBorder(),
-      shortcuts: <ShortcutActivator, Intent>{
-        if (downFocusNode != null)
-          const SingleActivator(LogicalKeyboardKey.arrowDown):
-              const DirectionalFocusIntent(TraversalDirection.down),
-        if (upFocusNode != null)
-          const SingleActivator(LogicalKeyboardKey.arrowUp):
-              const DirectionalFocusIntent(TraversalDirection.up),
-        if (leftFocusNode != null)
-          const SingleActivator(LogicalKeyboardKey.arrowLeft):
-              const DirectionalFocusIntent(TraversalDirection.left),
-        if (rightFocusNode != null)
-          const SingleActivator(LogicalKeyboardKey.arrowRight):
-              const DirectionalFocusIntent(TraversalDirection.right),
-      },
-      actions: <Type, Action<Intent>>{
-        DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
-          onInvoke: (intent) {
-            switch (intent.direction) {
-              case TraversalDirection.down:
-                downFocusNode?.requestFocus();
-              case TraversalDirection.up:
-                upFocusNode?.requestFocus();
-              case TraversalDirection.left:
-                leftFocusNode?.requestFocus();
-              case TraversalDirection.right:
-                rightFocusNode?.requestFocus();
-            }
-            return null;
-          },
-        ),
-      },
-      child: Semantics(
-        button: true,
-        child: FrostedGlass(
-          borderRadius: 999,
-          child: IconButton(
-            padding: EdgeInsets.zero,
-            onPressed: onTap,
-            icon: Icon(
-              icon,
-              size: 19,
-              color: Colors.white.withValues(alpha: .90),
+    const visualSize = 34.0;
+    const hitSize = 44.0;
+    final button = _tooltip(
+      semanticLabel,
+      RemoteFocusFrame(
+        autofocus: autofocus,
+        focusNode: focusNode,
+        onActivate: onTap,
+        borderColor: Colors.white,
+        shape: const CircleBorder(),
+        shortcuts: <ShortcutActivator, Intent>{
+          if (downFocusNode != null)
+            const SingleActivator(LogicalKeyboardKey.arrowDown):
+                const DirectionalFocusIntent(TraversalDirection.down),
+          if (upFocusNode != null)
+            const SingleActivator(LogicalKeyboardKey.arrowUp):
+                const DirectionalFocusIntent(TraversalDirection.up),
+          if (leftFocusNode != null)
+            const SingleActivator(LogicalKeyboardKey.arrowLeft):
+                const DirectionalFocusIntent(TraversalDirection.left),
+          if (rightFocusNode != null)
+            const SingleActivator(LogicalKeyboardKey.arrowRight):
+                const DirectionalFocusIntent(TraversalDirection.right),
+        },
+        actions: <Type, Action<Intent>>{
+          DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
+            onInvoke: (intent) {
+              switch (intent.direction) {
+                case TraversalDirection.down:
+                  downFocusNode?.requestFocus();
+                case TraversalDirection.up:
+                  upFocusNode?.requestFocus();
+                case TraversalDirection.left:
+                  leftFocusNode?.requestFocus();
+                case TraversalDirection.right:
+                  rightFocusNode?.requestFocus();
+              }
+              return null;
+            },
+          ),
+        },
+        child: Semantics(
+          label: semanticLabel,
+          button: true,
+          child: SizedBox.square(
+            dimension: hitSize,
+            child: Material(
+              color: Colors.transparent,
+              child: InkResponse(
+                onTap: onTap,
+                radius: hitSize / 2,
+                child: Center(
+                  child: SizedBox.square(
+                    dimension: visualSize,
+                    child: FrostedGlass(
+                      borderRadius: 999,
+                      child: Center(
+                        child: Icon(
+                          icon,
+                          size: 19,
+                          color: Colors.white.withValues(alpha: .90),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -1481,11 +1594,11 @@ class _PlayerViewState extends State<PlayerView> {
     if (menuKey != null) {
       return SizedBox.square(
         key: menuKey,
-        dimension: 34,
-        child: SizedBox.square(dimension: 34, key: key, child: button),
+        dimension: hitSize,
+        child: SizedBox.square(dimension: hitSize, key: key, child: button),
       );
     }
-    return SizedBox.square(dimension: 34, key: key, child: button);
+    return SizedBox.square(dimension: hitSize, key: key, child: button);
   }
 
   // ------------------------------------------------------------------
@@ -1571,111 +1684,126 @@ class _PlayerViewState extends State<PlayerView> {
     final short = MediaQuery.sizeOf(context).height < 400;
     final glyph = short ? 20.0 : (compact ? 24.0 : 30.0);
     final enabled = _playEnabled;
-    return AnimatedPressScale(
-      key: const ValueKey('playback-play-pause-button'),
-      enabled: enabled,
-      externalPressed: _playPausePressed,
-      child: RemoteFocusFrame(
-        enabled: enabled,
-        focusNode: _playPauseFocus,
-        onActivate: enabled
-            ? () => widget.onPlayback(PlaybackCommand.playPause)
-            : null,
-        onPressChange: (pressed) => _playPausePressed.value = pressed,
-        borderColor: Colors.white,
-        shape: G2ContinuousBorder(radius: radius),
-        shortcuts: <ShortcutActivator, Intent>{
-          const SingleActivator(LogicalKeyboardKey.arrowUp):
-              const DirectionalFocusIntent(TraversalDirection.up),
-          if (_previousEnabled)
-            const SingleActivator(LogicalKeyboardKey.arrowLeft):
-                const DirectionalFocusIntent(TraversalDirection.left),
-          if (_nextEnabled)
-            const SingleActivator(LogicalKeyboardKey.arrowRight):
-                const DirectionalFocusIntent(TraversalDirection.right),
-          const SingleActivator(LogicalKeyboardKey.arrowDown):
-              const DirectionalFocusIntent(TraversalDirection.down),
-        },
-        actions: <Type, Action<Intent>>{
-          DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
-            onInvoke: (intent) {
-              final target = switch (intent.direction) {
-                TraversalDirection.up =>
-                  _lyricsToggleVisible
-                      ? _lyricsToggleFocus
-                      : (_seekable
-                            ? _progressFocus
-                            : (_menuVisible ? _menuFocus : null)),
-                TraversalDirection.left =>
-                  _previousEnabled ? _previousFocus : null,
-                TraversalDirection.right =>
-                  _nextEnabled ? _nextFocus : _volumeFocus,
-                TraversalDirection.down => _volumeFocus,
-              };
-              target?.requestFocus();
-              return null;
+    final playing = widget.state.playback.isPlaying;
+    final label = playing ? '暂停' : '播放';
+    return _tooltip(
+      label,
+      Semantics(
+        label: label,
+        button: true,
+        child: AnimatedPressScale(
+          key: const ValueKey('playback-play-pause-button'),
+          enabled: enabled,
+          externalPressed: _playPausePressed,
+          child: RemoteFocusFrame(
+            enabled: enabled,
+            focusNode: _playPauseFocus,
+            onActivate: enabled
+                ? () => widget.onPlayback(PlaybackCommand.playPause)
+                : null,
+            onPressChange: (pressed) => _playPausePressed.value = pressed,
+            borderColor: Colors.white,
+            shape: G2ContinuousBorder(radius: radius),
+            shortcuts: <ShortcutActivator, Intent>{
+              const SingleActivator(LogicalKeyboardKey.arrowUp):
+                  const DirectionalFocusIntent(TraversalDirection.up),
+              if (_previousEnabled)
+                const SingleActivator(LogicalKeyboardKey.arrowLeft):
+                    const DirectionalFocusIntent(TraversalDirection.left),
+              if (_nextEnabled)
+                const SingleActivator(LogicalKeyboardKey.arrowRight):
+                    const DirectionalFocusIntent(TraversalDirection.right),
+              const SingleActivator(LogicalKeyboardKey.arrowDown):
+                  const DirectionalFocusIntent(TraversalDirection.down),
             },
-          ),
-        },
-        child: AnimatedOpacity(
-          opacity: enabled ? 1 : .45,
-          duration: reduceMotion
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          child: SizedBox.square(
-            dimension: short
-                ? 48
-                : (compact
-                      ? 60
-                      : (MediaQuery.sizeOf(context).width >= 1500 ? 82 : 70)),
-            // Reference design: the primary action is an opaque white disc.
-            // Previous/next and the volume capsule use frosted glass.
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xF2FFFFFF),
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: .12),
-                    blurRadius: 20,
-                    offset: const Offset(0, 5),
-                  ),
-                ],
+            actions: <Type, Action<Intent>>{
+              DirectionalFocusIntent: CallbackAction<DirectionalFocusIntent>(
+                onInvoke: (intent) {
+                  final target = switch (intent.direction) {
+                    TraversalDirection.up =>
+                      _lyricsToggleVisible
+                          ? _lyricsToggleFocus
+                          : (_seekable
+                                ? _progressFocus
+                                : (_menuVisible ? _menuFocus : null)),
+                    TraversalDirection.left =>
+                      _previousEnabled ? _previousFocus : null,
+                    TraversalDirection.right =>
+                      _nextEnabled ? _nextFocus : _volumeFocus,
+                    TraversalDirection.down => _volumeFocus,
+                  };
+                  target?.requestFocus();
+                  return null;
+                },
               ),
-              child: Material(
-                color: Colors.transparent,
-                shape: const CircleBorder(),
-                clipBehavior: Clip.antiAlias,
-                child: InkResponse(
-                  onTap: enabled
-                      ? () => widget.onPlayback(PlaybackCommand.playPause)
-                      : null,
-                  radius: 60,
-                  child: Center(
-                    child: AnimatedSwitcher(
-                      duration: reduceMotion
-                          ? Duration.zero
-                          : const Duration(milliseconds: 170),
-                      switchInCurve: Curves.easeOutCubic,
-                      transitionBuilder: (child, animation) => FadeTransition(
-                        opacity: animation,
-                        child: ScaleTransition(
-                          scale: Tween<double>(begin: .82, end: 1).animate(
-                            CurvedAnimation(
-                              parent: animation,
-                              curve: Curves.easeOutCubic,
-                            ),
-                          ),
-                          child: child,
-                        ),
+            },
+            child: AnimatedOpacity(
+              opacity: enabled ? 1 : .45,
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 160),
+              child: SizedBox.square(
+                dimension: short
+                    ? 48
+                    : (compact
+                          ? 60
+                          : (MediaQuery.sizeOf(context).width >= 1500
+                                ? 82
+                                : 70)),
+                // Reference design: the primary action is an opaque white disc.
+                // Previous/next and the volume capsule use frosted glass.
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: const Color(0xF2FFFFFF),
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: .12),
+                        blurRadius: 20,
+                        offset: const Offset(0, 5),
                       ),
-                      child: FusionVectorIcon(
-                        widget.state.playback.isPlaying
-                            ? FusionIcons.pause
-                            : FusionIcons.play,
-                        key: ValueKey<bool>(widget.state.playback.isPlaying),
-                        size: glyph,
-                        color: const Color(0xE61A1C22),
+                    ],
+                  ),
+                  child: Material(
+                    color: Colors.transparent,
+                    shape: const CircleBorder(),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkResponse(
+                      onTap: enabled
+                          ? () => widget.onPlayback(PlaybackCommand.playPause)
+                          : null,
+                      radius: 60,
+                      child: Center(
+                        child: AnimatedSwitcher(
+                          duration: reduceMotion
+                              ? Duration.zero
+                              : const Duration(milliseconds: 170),
+                          switchInCurve: Curves.easeOutCubic,
+                          transitionBuilder: (child, animation) =>
+                              FadeTransition(
+                                opacity: animation,
+                                child: ScaleTransition(
+                                  scale: Tween<double>(begin: .82, end: 1)
+                                      .animate(
+                                        CurvedAnimation(
+                                          parent: animation,
+                                          curve: Curves.easeOutCubic,
+                                        ),
+                                      ),
+                                  child: child,
+                                ),
+                              ),
+                          child: FusionVectorIcon(
+                            widget.state.playback.isPlaying
+                                ? FusionIcons.pause
+                                : FusionIcons.play,
+                            key: ValueKey<bool>(
+                              widget.state.playback.isPlaying,
+                            ),
+                            size: glyph,
+                            color: const Color(0xE61A1C22),
+                          ),
+                        ),
                       ),
                     ),
                   ),

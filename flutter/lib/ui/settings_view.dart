@@ -31,6 +31,8 @@ abstract final class _GlassStyle {
   static const textPrimary = Color(0xEBFFFFFF);
   static const textSecondary = FusionGlassColors.supportingText;
   static const textDisabled = Color(0xA6FFFFFF);
+  // Section headers sit one step below row titles in the type hierarchy.
+  static const sectionHeader = Color(0xA6FFFFFF);
   static const icon = Color(0xB8FFFFFF);
   static const iconMuted = Color(0x94FFFFFF);
   // Monochrome glass accent: the selected device identity uses the same
@@ -304,7 +306,9 @@ class _SettingsViewState extends State<SettingsView> {
                                 title: action.label,
                                 onTap: action.onTap,
                                 enabled: !widget.state.busy,
-                                trailing: const Icon(Icons.chevron_right_rounded),
+                                trailing: const Icon(
+                                  Icons.chevron_right_rounded,
+                                ),
                               ),
                             if (widget.showMenuActions) _exportLogsRow(),
                           ]),
@@ -1075,10 +1079,11 @@ class _SectionTitle extends StatelessWidget {
         child: Text(
           text,
           style: const TextStyle(
-            fontSize: 16,
-            color: _GlassStyle.textPrimary,
+            fontSize: 13,
+            color: _GlassStyle.sectionHeader,
             fontWeight: FusionTypography.semiBoldFontWeight,
             fontVariations: FusionTypography.semiBold,
+            letterSpacing: .78, // .06em at 13px
           ),
         ),
       ),

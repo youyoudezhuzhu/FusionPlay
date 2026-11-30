@@ -373,8 +373,11 @@ ThemeData fusionTheme() {
       ),
     ),
     splashFactory: NoSplash.splashFactory,
-    highlightColor: Colors.transparent,
-    hoverColor: Colors.transparent,
+    // Every visible surface is dark glass, so a low-alpha white overlay reads
+    // as a subtle lift on hover and as a pressed state without a ripple.
+    // Focus is drawn by RemoteFocusFrame instead.
+    highlightColor: const Color(0x1AFFFFFF),
+    hoverColor: const Color(0x0FFFFFFF),
     focusColor: Colors.transparent,
   );
 }

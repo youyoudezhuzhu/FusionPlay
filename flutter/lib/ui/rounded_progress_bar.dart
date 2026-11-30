@@ -18,6 +18,7 @@ class RoundedProgressBar extends StatefulWidget {
     required this.onChanged,
     this.seekEnabled,
     this.showThumb = true,
+    this.revealThumbOnHover = false,
     this.onChangeCancel,
     this.focusBorderColor = Colors.black,
     this.focusNode,
@@ -25,6 +26,8 @@ class RoundedProgressBar extends StatefulWidget {
     this.downFocusNode,
     this.onChangeStart,
     this.onChangeEnd,
+    this.semanticsLabel,
+    this.semanticsValue,
   });
   final double value;
   final bool enabled;
@@ -33,6 +36,11 @@ class RoundedProgressBar extends StatefulWidget {
   final ValueChanged<double> onChanged;
   final bool? seekEnabled;
   final bool showThumb;
+
+  /// Shows the drag handle while a pointer hovers the bar, or while it is
+  /// focused/touched, even when [showThumb] is false. Desktop users then see
+  /// that the track is draggable without the thumb sitting on screen at rest.
+  final bool revealThumbOnHover;
   final VoidCallback? onChangeCancel;
   final Color focusBorderColor;
   final FocusNode? focusNode;
@@ -40,6 +48,11 @@ class RoundedProgressBar extends StatefulWidget {
   final FocusNode? downFocusNode;
   final ValueChanged<double>? onChangeStart;
   final ValueChanged<double>? onChangeEnd;
+
+  /// Screen-reader label/value for the slider. When [semanticsLabel] is null
+  /// the bar stays outside the semantics tree, as before.
+  final String? semanticsLabel;
+  final String? semanticsValue;
 
   @override
   State<RoundedProgressBar> createState() => _RoundedProgressBarState();
@@ -49,11 +62,22 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
   double? dragging;
   bool focused = false;
   bool touching = false;
+  bool hovering = false;
+
+  /// The thumb is visible when it is always on, or when a pointer, focus or a
+  /// touch is on the bar and hover-reveal is enabled.
+  bool get thumbRevealed =>
+      widget.showThumb ||
+      (widget.revealThumbOnHover && (focused || touching || hovering));
 
   bool get interactionEnabled => widget.enabled && (widget.seekEnabled ?? true);
 
   void setTouching(bool value) {
     if (touching != value) setState(() => touching = value);
+  }
+
+  void _setHovering(bool value) {
+    if (hovering != value) setState(() => hovering = value);
   }
 
   @override
@@ -91,7 +115,7 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
       final value = (dragging ?? widget.value).clamp(0.0, 1.0);
       final highlighted = focused || touching;
       final inset = math.min(
-        widget.showThumb ? 10.0 : 8.0,
+        widget.showThumb || widget.revealThumbOnHover ? 10.0 : 8.0,
         constraints.maxWidth / 2,
       );
       final active = widget.enabled
@@ -102,7 +126,7 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
           : widget.inactiveColor.withValues(alpha: widget.inactiveColor.a * .5);
       final reduceMotion =
           MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-      return RemoteFocusFrame(
+      final frame = RemoteFocusFrame(
         enabled: interactionEnabled,
         focusNode: widget.focusNode,
         showBorder: false,
@@ -199,7 +223,7 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
                     thumb: widget.enabled
                         ? active.withValues(alpha: 1)
                         : active,
-                    showThumb: widget.showThumb,
+                    showThumb: thumbRevealed,
                     inset: inset,
                     focusProgress: focusProgress,
                   ),
@@ -208,6 +232,24 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
             ),
           ),
         ),
+      );
+      final bar = widget.revealThumbOnHover
+          ? MouseRegion(
+              onEnter: (_) => _setHovering(true),
+              onExit: (_) => _setHovering(false),
+              cursor: interactionEnabled
+                  ? SystemMouseCursors.click
+                  : MouseCursor.defer,
+              child: frame,
+            )
+          : frame;
+      final label = widget.semanticsLabel;
+      if (label == null) return bar;
+      return Semantics(
+        slider: true,
+        label: label,
+        value: widget.semanticsValue,
+        child: bar,
       );
     },
   );
