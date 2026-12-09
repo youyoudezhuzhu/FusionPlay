@@ -106,7 +106,7 @@ sudo avahi-browse -rt _raop._tcp   | head
 
 ### 4.4 桌面入口 / Web UI
 
-- 桌面点击 FusionPlay 图标应进入共享播放器。三点菜单打开设置，右下角飞牛菜单可切换音箱、管理输出或新建实例。
+- 桌面点击 FusionPlay 图标应进入共享播放器。三点菜单打开设置，右下角飞牛菜单打开音箱页，选择唯一绑定的输出音箱并调节其曲线。
 - 访问旧书签 `#/settings` 应打开 Flutter 设置面板。`#/audio` 应打开音箱玻璃页面中的主接收器输出。旧脚本 `js/page-audio.js` 应返回 404。
 - 远程访问请认准桌面图标或 `/app/fusionplay-fnos/`；**不要**把 `http://<NAS>:18080` 当对外入口
   （端口只绑 loopback）。

@@ -5,16 +5,16 @@
 #   - source 第三方固定 thirdparty
 # 打包时按原生后台的架构写入 platform，x86_64 取 x86，AArch64 取 arm。
 appname               = fusionplay-fnos
-version               = 1.7.16
+version               = 1.7.17
 display_name          = "FusionPlay"
-desc                  = "把 AirPlay 2 / DLNA / 小米妙播音频接到飞牛 NAS 的音频输出设备（多声卡、发送端主音量、校准）"
+desc                  = "把 AirPlay 2 / DLNA / 小米妙播音频接到飞牛 NAS 的输出音箱（单实例、可选音箱、逐设备校准）"
 source                = thirdparty
 platform              = x86
 maintainer            = "youyoudezhuzhu"
 maintainer_url        = https://github.com/youyoudezhuzhu/FusionPlay
 distributor           = "youyoudezhuzhu"
 distributor_url       = https://github.com/youyoudezhuzhu/FusionPlay
-changelog             = "支持 x86_64 和 ARM64 独立安装包。可在播放器中切换音箱实例，选择 NAS 授权目录保存更新包，并在应用中心手动安装。"
+changelog             = "改为单实例：只绑定一只输出音箱，在音箱页选择并调节它的曲线。提供 x86_64 和 ARM64 独立安装包，可选择 NAS 授权目录保存更新包。"
 desktop_uidir         = ui
 desktop_applaunchname = fusionplay-fnos.main
 service_port          = 18080

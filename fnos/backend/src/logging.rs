@@ -4,7 +4,6 @@
 //! `$TRIM_PKGVAR/fusionplay.log`. Rotation rewrites the same inode (tail-trim),
 //! so a long-running daemon never needs a restart and keeps its fd.
 
-use crate::config::SpeakerInstance;
 use crate::shared_logging::{self, DiagnosticFiles, MIB};
 use anyhow::{Context, Result};
 use std::fs::OpenOptions;
@@ -61,8 +60,7 @@ fn level_from_str(level: &str) -> (u8, &'static str) {
 pub fn init(dir: &Path, level: &str, max_bytes: u64, keep_bytes: u64) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("无法创建日志目录 {}", dir.display()))?;
     let log_file = dir.join("fusionplay.log");
-    let worker = std::env::var_os("FUSIONPLAY_PARENT_PID").is_some();
-    let max = max_bytes.clamp(MIB, if worker { MIB } else { 5 * MIB });
+    let max = max_bytes.clamp(MIB, 5 * MIB);
     let keep = keep_bytes.clamp(64 * 1024, max / 2);
     let sink = DiagnosticFiles::open(&log_file, max, keep, false)
         .with_context(|| format!("无法打开日志 {}", log_file.display()))?;
@@ -123,9 +121,8 @@ pub fn recent_lines(lines: usize) -> Vec<String> {
     rows
 }
 
-/// config.validate restricts instance IDs to single path components.
-pub fn export_report(dir: &Path, speakers: &[SpeakerInstance]) -> String {
-    let budget = (2 * MIB / (2 * speakers.len() as u64 + 3)).min(256 * 1024);
+pub fn export_report(dir: &Path) -> String {
+    let budget = (2 * MIB / 3).min(256 * 1024);
     let mut report = format!(
         "FusionPlay fnOS {} ({})\n",
         crate::VERSION,
@@ -140,44 +137,34 @@ pub fn export_report(dir: &Path, speakers: &[SpeakerInstance]) -> String {
         report.push('\n');
     };
     section("服务启停 / stderr", dir.join("app.log"));
-    section("主接收器 WARN / ERROR", dir.join("errors.log"));
-    section("主接收器", dir.join("fusionplay.log"));
-    for speaker in speakers {
-        section(
-            &format!("音箱 {} ({}) WARN / ERROR", speaker.name, speaker.id),
-            dir.join("instances").join(&speaker.id).join("errors.log"),
-        );
-        section(
-            &format!("音箱 {} ({})", speaker.name, speaker.id),
-            dir.join("instances")
-                .join(&speaker.id)
-                .join("fusionplay.log"),
-        );
-    }
+    section("接收器 WARN / ERROR", dir.join("errors.log"));
+    section("接收器", dir.join("fusionplay.log"));
     report
 }
 
-pub fn clean_retired_logs(dir: &Path, speakers: &[SpeakerInstance]) {
+/// Drop log files left behind by the removed multi-speaker instances. Receivers
+/// no longer run per-speaker workers, so whatever is under `instances/` is a
+/// leftover from an older version.
+pub fn clean_retired_logs(dir: &Path) {
     let Ok(entries) = dir.join("instances").read_dir() else {
         return;
     };
     let mut retired = Vec::new();
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ty| ty.is_dir())
-            || speakers.iter().any(|s| entry.file_name() == s.id.as_str())
-        {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        for name in ["fusionplay.log", "errors.log"] {
-            let log = entry.path().join(name);
-            if let Ok(meta) = log.symlink_metadata() {
+        for name in ["fusionplay.log", "errors.log", "app.log", "config.json"] {
+            let file = entry.path().join(name);
+            if let Ok(meta) = file.symlink_metadata() {
                 if meta.is_file() {
                     if let Ok(time) = meta.modified() {
-                        retired.push((time, log, meta.len()));
+                        retired.push((time, file, meta.len()));
                     }
                 }
             }
         }
+        let _ = std::fs::remove_dir(entry.path()); // only succeeds once empty
     }
     retired.sort_unstable_by(|a, b| b.cmp(a));
     let mut used = 0;
@@ -199,52 +186,37 @@ mod tests {
     use super::*;
     use std::{fs, time::SystemTime};
     #[test]
-    fn export_includes_room_and_startup_errors_even_after_a_long_utf8_log() {
+    fn export_includes_startup_and_receiver_errors_even_after_a_long_utf8_log() {
         let root = tempfile::tempdir().unwrap();
-        let room = root.path().join("instances/kitchen");
-        fs::create_dir_all(&room).unwrap();
         fs::write(root.path().join("app.log"), "startup failure").unwrap();
         fs::write(
             root.path().join("fusionplay.log"),
             "曲".repeat(140000) + "新事件",
         )
         .unwrap();
-        fs::write(room.join("errors.log"), "ALSA open failed").unwrap();
-        let speaker = SpeakerInstance {
-            id: "kitchen".into(),
-            name: "厨房".into(),
-            device_id: "usb".into(),
-        };
-        let report = export_report(root.path(), &[speaker]);
-        for expected in [
-            "startup failure",
-            "新事件",
-            "厨房 (kitchen)",
-            "ALSA open failed",
-        ] {
+        fs::write(root.path().join("errors.log"), "ALSA open failed").unwrap();
+        let report = export_report(root.path());
+        for expected in ["startup failure", "新事件", "ALSA open failed"] {
             assert!(report.contains(expected), "{expected}");
         }
         assert!(report.len() < 300 * 1024);
     }
 
     #[test]
-    fn retired_logs_expire_without_removing_speaker_identity_or_active_logs() {
+    fn retired_logs_expire_without_removing_fresh_ones() {
         let root = tempfile::tempdir().unwrap();
-        let active = SpeakerInstance {
-            id: "live".into(),
-            name: "live".into(),
-            device_id: "usb".into(),
-        };
-        for room in ["live", "old"] {
+        for room in ["fresh", "old"] {
             let path = root.path().join("instances").join(room);
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("config.json"), "{}").unwrap();
             let log = std::fs::File::create(path.join("errors.log")).unwrap();
-            log.set_modified(SystemTime::now() - shared_logging::IDLE_RETENTION)
-                .unwrap();
+            if room == "old" {
+                log.set_modified(SystemTime::now() - shared_logging::IDLE_RETENTION)
+                    .unwrap();
+            }
         }
-        clean_retired_logs(root.path(), &[active]);
-        assert!(root.path().join("instances/live/errors.log").exists());
+        clean_retired_logs(root.path());
+        assert!(root.path().join("instances/fresh/errors.log").exists());
         assert!(root.path().join("instances/old/config.json").exists());
         assert!(!root.path().join("instances/old/errors.log").exists());
     }

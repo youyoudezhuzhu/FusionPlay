@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright, expect
 
 repo = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(
-    description="Render fnOS production pages against a local eight-room fixture."
+    description="Render fnOS production pages against a local single-speaker fixture."
 )
 parser.add_argument(
     "--sdk-archive",
@@ -33,12 +33,7 @@ if (
     parser.error("unexpected SDK checksum")
 out = args.output
 out.mkdir(parents=True, exist_ok=True)
-names = ["客厅", "书房", "餐厅", "卧室", "工作室", "影音室", "阳台", "儿童房"]
-ids = ["default", *[f"room-{n}" for n in range(1, 8)]]
-rooms = [
-    {"id": i, "name": n, "device_id": f"usb{k}"}
-    for k, (i, n) in enumerate(zip(ids, names))
-]
+names = ["客厅", "书房", "餐厅", "卧室", "工作室"]
 devices = [
     dict(
         id="usb" + str(k),
@@ -56,7 +51,6 @@ cfg = {
     "protocols": {p: {"enabled": True} for p in ["miplay", "airplay", "dlna"]},
     "audio": {
         "devices": devices,
-        "instances": rooms[1:],
         "global_attenuation_percent": 95,
         "muted": False,
     },
@@ -64,11 +58,11 @@ cfg = {
 lyrics = None
 
 
-def status(room):
-    source = {"default": "dlna", "room-1": "airplay", "room-2": "miplay"}.get(room)
+def status():
+    source = "dlna"
     return dict(
         current_source=source,
-        receiver_name=names[ids.index(room)],
+        receiver_name=cfg["receiver"]["name"],
         media={
             "title": "Starlight",
             "artist": "Muse · Drones",
@@ -104,14 +98,16 @@ def api(r):
         raise Exception(r.request.method + " " + path)
     if "artwork/" in path:
         return r.fulfill(path=photo)
-    if path.endswith("/status"):
-        data = status(path.split("/")[1])
+    if path == "status":
+        data = status()
     else:
         data = {
             "config": cfg,
-            "instances": {"default": "default", "instances": rooms},
+            "instances": {"default": "default", "instances": [
+                {"id": "default", "name": cfg["receiver"]["name"],
+                 "device_id": next(d["id"] for d in devices if d["enabled"])}]},
             "devices": {"devices": devices},
-            "status": status("default"),
+            "status": status(),
             "logs": {"lines": ["[INFO] 音箱已就绪", "[INFO] 接收服务已启动"]},
             "diagnostics": {
                 "backend": "ALSA",
@@ -143,6 +139,7 @@ with tempfile.TemporaryDirectory() as work:
         )
         ctx = b.new_context(viewport={"width": 1100, "height": 680})
         ctx.route("**/api/**", api)
+        ctx.route("**/artwork/**", lambda r: r.fulfill(path=photo))
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -183,7 +180,7 @@ with tempfile.TemporaryDirectory() as work:
                 assert card.evaluate("e=>getComputedStyle(e).backdropFilter") == "none"
             snap(name)
 
-        page.goto(base + "player/index.html?instance=default")
+        page.goto(base + "player/index.html")
         page.locator("flutter-view").wait_for(state="attached")
         page.wait_for_timeout(1100)
 
@@ -199,11 +196,11 @@ with tempfile.TemporaryDirectory() as work:
         snap("lyrics")
         lyrics = None
         page.wait_for_timeout(1500)
-        page.get_by_role("button", name="飞牛音箱").click()
+        page.get_by_role("button", name="输出音箱").click()
         snap("speaker-menu")
         def open_settings():
             page.goto("about:blank")
-            page.goto(base + "player/index.html?instance=default#/settings")
+            page.goto(base + "player/index.html#/settings")
             page.locator("flutter-view").wait_for(state="attached")
             page.wait_for_timeout(1500)
             sem()
@@ -236,14 +233,11 @@ with tempfile.TemporaryDirectory() as work:
             expect(page.get_by_role("button", name=action, exact=True)).to_be_visible()
             snap(name)
             page.get_by_role("button", name=action, exact=True).click()
-        for section, room, sel in [
-            ("rooms", "default", ".room"),
-            ("new", "default", "#bind-form"),
-            ("edit", "room-1", "#bind-form"),
-            ("curve", "room-1", "#editor"),
-            ("outputs", "default", "#outputs-form"),
+        for section, sel in [
+            ("speaker", "#outputs-form"),
+            ("curve", "#editor"),
         ]:
-            html(section, "speakers.html?instance=" + room + "#" + section, sel)
+            html(section, "speakers.html#" + section, sel)
             if section == "curve":
                 probe = page.locator("#probe")
                 thumb = page.locator(".probe-lens")
@@ -260,15 +254,15 @@ with tempfile.TemporaryDirectory() as work:
                     diff = ImageStat.Stat(ImageChops.difference(bent, flat)).mean
                     assert max(diff) > 2, (target, diff)
                 stripes.evaluate("e=>e.remove()")
-            if section == "edit":
-                page.locator("#remove-instance").click()
+            if section == "speaker":
+                page.locator("#output-forget").click()
                 expect(page.locator("dialog")).to_be_visible()
                 assert page.evaluate("document.activeElement.value === 'cancel'")
                 snap("confirm")
                 page.keyboard.press("Escape")
                 expect(page.locator("dialog")).not_to_be_visible()
-                expect(page.locator("#remove-instance")).to_be_focused()
-        html("update", "update.html?instance=room-1", ".card")
+                expect(page.locator("#output-forget")).to_be_focused()
+        html("update", "update.html", ".card")
         expect(page.locator("#release")).to_have_text("已是最新版本")
         # Measure displacement on the live card, retaining blur, tint and border.
 
@@ -310,19 +304,12 @@ with tempfile.TemporaryDirectory() as work:
         page.add_style_tag(content=".scene::before{display:none!important}")
         verify_rim(raster(), calibrated=True)
         page.evaluate("fpSetEffects(false)")
-        html("curve-off", "speakers.html?instance=room-1#curve", "#editor", False)
-        for section, room, selector in [
-            ("rooms", "default", ".room"),
-            ("new", "default", "#bind-form"),
-            ("edit", "room-1", "#bind-form"),
-            ("outputs", "default", "#outputs-form"),
-            ("update", "room-1", ".card"),
+        html("curve-off", "speakers.html#curve", "#editor", False)
+        for section, selector in [
+            ("speaker", "#outputs-form"),
+            ("update", ".card"),
         ]:
-            url = (
-                "update.html?instance=room-1"
-                if section == "update"
-                else f"speakers.html?instance={room}#{section}"
-            )
+            url = "update.html" if section == "update" else f"speakers.html#{section}"
             page.goto(base + url)
             card = page.locator(selector).first
             expect(card).to_be_visible()
@@ -333,9 +320,7 @@ with tempfile.TemporaryDirectory() as work:
             )
         page.evaluate("fpSetEffects(true)")
         page.set_viewport_size({"width": 390, "height": 760})
-        html("rooms-mobile", "speakers.html?instance=room-1#rooms", ".room")
-        page.locator(".room").last.scroll_into_view_if_needed()
-        expect(page.locator(".room").last).to_be_in_viewport()
-        html("curve-mobile", "speakers.html?instance=room-1#curve", "#editor")
+        html("speaker-mobile", "speakers.html#speaker", "#outputs-form")
+        html("curve-mobile", "speakers.html#curve", "#editor")
         assert not errors, errors
         b.close()

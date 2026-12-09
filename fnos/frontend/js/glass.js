@@ -23,11 +23,9 @@ FP.initGlass = function () {
   art.onload = () => { art.hidden = false; };
   art.onerror = () => { art.hidden = true; };
 
-  return function updateArtwork(status, instance) {
+  return function updateArtwork(status) {
     let url = status && status.current_source && status.media && status.media.cover_url || '';
-    if (instance && url.startsWith('artwork/')) {
-      url = FP.apiUrl('/api/instances/' + encodeURIComponent(instance) + '/' + url);
-    }
+    if (url.startsWith('artwork/')) url = FP.apiUrl('/' + url);
     if (url === lastArt) return;
     lastArt = url;
     art.hidden = true;

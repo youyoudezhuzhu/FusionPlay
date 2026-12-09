@@ -156,11 +156,11 @@ flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none 
 9. 从同一提交打单个 `vX.Y.Z` 标签并推送
 
 ```sh
-git tag v1.7.16
-git push origin v1.7.16
+git tag v1.7.17
+git push origin v1.7.17
 ```
 
-`release.yml` 会构建：Android ARM64 APK、Windows x64 EXE、Windows 便携 ZIP、飞牛 x64 FPK、飞牛 ARM64 FPK；
+`release.yml` 会构建：Android 通用 APK（32/64 位）、Windows x64 EXE、Windows 便携 ZIP、飞牛 x64 FPK、飞牛 ARM64 FPK；
 全部齐全后发布到同一个 Release。
 
 ### 5.2 发布后核对
@@ -217,7 +217,7 @@ export FUSIONPLAY_ABIS=arm64-v8a
 
 ### 飞牛
 
-- 桌面入口进入共享播放器；右上三点菜单为共享设置/诊断/更新，右下角飞牛菜单进入音箱切换/新建实例。
+- 桌面入口进入共享播放器；右上三点菜单为共享设置/诊断/更新，右下角飞牛菜单进入音箱页（唯一实例、选择输出音箱与曲线）。
 - `fnos/frontend/index.html` 只兼容旧书签；FPK 构建有白名单，`check-fpk.sh` 会拒绝旧后台资源。
 - 主题值改 `flutter/lib/theme/fusion_theme.dart` 后运行 `python3 tools/sync_web_theme.py`。
 - 排查升级：先看包架构、`/healthz`、`app.log`、`fusionplay.log`，用同架构覆盖安装测试。

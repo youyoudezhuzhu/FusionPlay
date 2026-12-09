@@ -85,14 +85,8 @@ window.FP = window.FP || {};
 
   const api = {
     saveOutputs: (original, audio) => request('PUT', '/api/outputs', {original, audio}, 45000),
-    instances: () => request('GET', '/api/instances'),
-    createSpeaker: (name, device_id) => request('POST', '/api/instances', {name, device_id}, 45000),
-    editSpeaker: (id, binding) => request('PUT', '/api/instances/' + encodeURIComponent(id) + '/binding', binding, 45000),
-    saveSpeakerCurve: (id, edit) => request('PUT', '/api/instances/' + encodeURIComponent(id) + '/curve', edit, 45000),
-    status: function (instance) {
-      const path = instance ? '/api/instances/' + encodeURIComponent(instance) + '/status' : '/api/status';
-      return request('GET', path, undefined, 9000);
-    },
+    saveCalibration: edit => request('PUT', '/api/calibration', edit, 45000),
+    status: function () { return request('GET', '/api/status', undefined, 9000); },
     config: function () { return request('GET', '/api/config', undefined, 9000); },
     devices: function () { return request('GET', '/api/devices', undefined, 10000); },
     refreshDevices: function () { return request('POST', '/api/devices/refresh', {}, 25000); },

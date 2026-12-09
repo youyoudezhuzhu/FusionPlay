@@ -18,9 +18,8 @@
   window.fpRecordBrowserError = message => {
     try {
       const records = rows();
-      const room = new URLSearchParams(location.search).get('instance') || 'default';
       const page = location.pathname.split('/').pop();
-      const text = '[' + page + ' ' + (/^[a-z0-9-]{1,40}$/.test(room) ? room : '?') + '] ' +
+      const text = '[' + page + '] ' +
         String(message).slice(0, 2400).replace(/(?:(?:https?|rtsp|file):\/\/|data:)\S+/gi, '<URL>')
           .replace(/(?:authorization|cookie)\s*[:=]\s*[^\r\n]+|(?:password|token|secret)\s*[:=]\s*[^\s,;]+/gi, '<redacted>');
       const last = records[records.length - 1];

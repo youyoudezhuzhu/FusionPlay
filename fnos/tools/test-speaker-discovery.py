@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Browse real IPv4 LAN advertisements for two running fnOS speaker receivers.
+"""Browse real IPv4 LAN advertisements for the running fnOS receiver.
 
 Install dnslib, then run this from the NAS or a computer on its LAN:
-  python3 fnos/tools/test-speaker-discovery.py <local-interface-ip> "客厅" "书房"
-The chosen names must be those configured on the NAS. No playback is initiated.
+  python3 fnos/tools/test-speaker-discovery.py <local-interface-ip> "客厅"
+The name must be the receiver name configured on the NAS. No playback is initiated.
 """
 import argparse
 import base64
@@ -105,14 +105,12 @@ def search(ip, names):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('local_ip')
-    parser.add_argument('names', nargs='+')
+    parser.add_argument('name')
     args = parser.parse_args()
-    if len(set(args.names)) < 2:
-        parser.error('provide at least two distinct advertised speaker names')
-    results = search(args.local_ip, args.names)
+    results = search(args.local_ip, [args.name])
     print(json.dumps(results, indent=2, ensure_ascii=False))
+    fields = results[args.name]
     for field in ('airplay_rtsp_port', 'airplay_device_id', 'dlna_udn', 'dlna_port',
                   'miplay_control_port', 'miplay_id', 'miplay_mac', 'lyra_udp_port'):
-        values = {fields.get(field) for fields in results.values()}
-        if not all(values) or len(values) != len(results):
-            raise SystemExit(f'Missing or duplicated {field}')
+        if not fields.get(field):
+            raise SystemExit(f'Missing {field}')

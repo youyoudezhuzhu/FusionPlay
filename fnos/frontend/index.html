@@ -6,14 +6,10 @@
   const routes = {
     '#/receive': 'player/index.html#/settings',
     '#/settings': 'player/index.html#/settings',
-    '#/audio': 'speakers.html#outputs',
+    '#/audio': 'speakers.html#speaker',
     '#/curve': 'speakers.html#curve'
   };
-  const query = new URLSearchParams(location.search);
-  const route = query.get('action') === 'new-instance' ? 'speakers.html#new' :
-    routes[location.hash] || 'player/index.html';
-  const target = new URL(route, document.baseURI);
-  target.search = location.search;
-  location.replace(target.href);
+  const route = routes[location.hash] || 'player/index.html';
+  location.replace(new URL(route, document.baseURI).href);
 </script>
 </head><body><a href="player/index.html">打开 FusionPlay 播放器</a></body></html>

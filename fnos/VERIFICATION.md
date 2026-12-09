@@ -387,7 +387,9 @@ GitHub Actions（tag `fnos-v0.2.3` → commit `ea29bd8`）：
 `fnos/fpk` 合入 `main`（fast-forward），main 上的 Android CI 将重新构建 `1.2.6` APK
 （包含妙播兼容 + AirPlay 音响身份）。CI 运行与产物哈希见发布记录。
 
-## 独立音箱与播放页（2026-11-21）
+## 独立音箱与播放页（2026-11-21，已在 1.7.17 移除）
+
+> 多音箱实例已在 1.7.17 移除。以下保留为当时版本的验证记录；当前版本只有单实例，复现命令相应删除。
 
 环境为 Linux x86_64、Chromium、Flutter Web 发布构建和空音频后端。两只音箱分别配置为默认输出和独立输出。
 
@@ -399,13 +401,12 @@ GitHub Actions（tag `fnos-v0.2.3` → commit `ea29bd8`）：
 | 两个浏览器标签页 | 使用测试媒体分别展示两首歌曲，两次暂停请求发往各自实例。在其中一个标签切换音箱，另一个标签保留原目标。 |
 | 回归与硬件边界 | Flutter 全套检查运行通过，飞牛后端 88 项测试通过。需要实体 ALSA 声卡的冒烟测试跳过。iPhone、HyperOS 和真实 NAS 多声卡的听感与稳定性仍待实机验证。 |
 
-复现并发播放测试时，先构建飞牛后端，再运行下列命令。组播检查需要一台正在运行两个接收器的测试主机，两个名称应与配置中的投送名称一致。
+当前版本复现组播发现时，先构建飞牛后端，再运行下列命令。名称应与配置中的接收器名称一致。
 
 ```bash
 cargo build --manifest-path fnos/backend/Cargo.toml
-python3 fnos/tools/test-speaker-instances.py fnos/backend/target/debug/fusionplay-fnos
 # 需安装 dnslib 并填入测试机局域网接口地址
-python3 fnos/tools/test-speaker-discovery.py <local-interface-ip> "客厅" "书房"
+python3 fnos/tools/test-speaker-discovery.py <local-interface-ip> "客厅"
 ```
 
 [音箱选择截图](../docs/platform-previews/fnos-speaker-picker.png) · [音箱设置截图](../docs/platform-previews/fnos-speaker-assignments.png)
@@ -442,10 +443,11 @@ cargo test --manifest-path fnos/backend/Cargo.toml --all-targets
 CHROMIUM=/usr/bin/chromium python3 fnos/tools/test-curve-page.py
 bash fnos/tools/build-fpk.sh
 bash fnos/tools/check-fpk.sh fnos/dist/fusionplay-fnos.fpk
-python3 fnos/tools/test-speaker-instances.py fnos/backend/target/release/fusionplay-fnos
 ```
 
-## 十个实例及并发投送
+## 十个实例及并发投送（历史记录，1.7.17 起已移除）
+
+> 多音箱实例已在 1.7.17 移除，`test-speaker-instances.py` 随之删除。以下仅保留当时版本的验证结果。
 
 最终测试包的 BUILD-INFO 为 `0.2.5 / 705d691`。在 Linux x86_64 上运行一个主接收器与九个独立接收器，每个接收器对应不同的逻辑输出。使用真实协议监听器、网络连接、解码器和 null 音频输出。发送内容是有已知曲名和歌词的测试音频。
 
@@ -469,10 +471,9 @@ DLNA 验证使用明确包含歌词文本的 DIDL。只发送歌词链接的控�
 ```sh
 cargo build --release --manifest-path fnos/backend/Cargo.toml
 python3 -m venv /tmp/fusionplay-sender
-/tmp/fusionplay-sender/bin/pip install 'pyatv==0.18.0' 'srptools==1.0.1' dnslib
-/tmp/fusionplay-sender/bin/python fnos/tools/test-speaker-instances.py fnos/backend/target/release/fusionplay-fnos --rooms 10 --airplay2
-# 对已经运行的 NAS 验证发现身份，传入测试机的局域网 IPv4 地址与投送名
-/tmp/fusionplay-sender/bin/python fnos/tools/test-speaker-discovery.py <local-ip> <name-1> <name-2> ...
+/tmp/fusionplay-sender/bin/pip install dnslib
+# 对已经运行的 NAS 验证发现身份，传入测试机的局域网 IPv4 地址与接收器名称
+/tmp/fusionplay-sender/bin/python fnos/tools/test-speaker-discovery.py <local-ip> "客厅"
 ```
 
 ## 2026-11-21 飞牛 DLNA 和旧界面复核
@@ -487,8 +488,6 @@ python3 -m venv /tmp/fusionplay-sender
 
 ```sh
 cargo test --locked --manifest-path fnos/backend/Cargo.toml --all-targets
-ffmpeg -loglevel error -f lavfi -i 'sine=frequency=440:duration=2.6' -ar 44100 -ac 2 -b:a 256k -y /tmp/fusionplay-test.mp3
-python3 fnos/tools/test-speaker-instances.py "${CARGO_TARGET_DIR:-fnos/backend/target}/debug/fusionplay-fnos" --rooms 8 --mp3 /tmp/fusionplay-test.mp3
 CHROMIUM=/usr/bin/chromium python3 fnos/tools/test-curve-page.py
 ```
 

@@ -121,12 +121,6 @@ impl Default for MiPlaySwitch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
-    /// Independent receiver processes. Legacy output groups still mirror the main stream.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instances: Vec<SpeakerInstance>,
-    /// Named sets of ALSA device IDs sharing the active receiver stream.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub output_groups: Vec<OutputGroup>,
     /// Master mix rate. The engine runs at this rate and resamples per device.
     pub sample_rate: u32,
     /// Global calibration attenuation, 0–100 % (100 = no extra attenuation).
@@ -143,8 +137,6 @@ pub struct AudioSettings {
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
-            instances: Vec::new(),
-            output_groups: Vec::new(),
             sample_rate: 48_000,
             global_attenuation_percent: 100.0,
             curve: VolumeCurve::default(),
@@ -152,20 +144,6 @@ impl Default for AudioSettings {
             devices: Vec::new(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SpeakerInstance {
-    /// Stable URL and on-disk identity, independent of display name or device.
-    pub id: String,
-    pub name: String,
-    pub device_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OutputGroup {
-    pub name: String,
-    pub devices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,20 +195,9 @@ impl Default for LoggingSettings {
 }
 
 impl Config {
-    pub fn has_primary(&self) -> bool {
-        self.audio.instances.is_empty() || self.audio.devices.iter().any(|d| d.enabled)
-    }
-
-    /// When all devices belong to named speakers, the parent only serves the
-    /// gateway. Keep saved protocol preferences for later re-enabling it.
-    pub(crate) fn primary_config(&self) -> Config {
-        let mut effective = self.clone();
-        if !self.has_primary() {
-            effective.protocols.airplay.enabled = false;
-            effective.protocols.dlna.enabled = false;
-            effective.protocols.miplay.enabled = false;
-        }
-        effective
+    /// The single bound speaker, if one is selected.
+    pub fn bound_device(&self) -> Option<&DeviceSetting> {
+        self.audio.devices.iter().find(|device| device.enabled)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -256,25 +223,37 @@ impl Config {
         }
     }
 
-    /// One-way, idempotent v1 -> v2 migration: the old global curve becomes the
-    /// default curve of every device that does not already have its own curve.
+    /// One-way, idempotent migration. v1's global curve becomes the default
+    /// curve of every device that does not already have its own curve. Any
+    /// version may still carry several enabled outputs from the old
+    /// multi-speaker receiver; only the first one stays bound.
     /// Returns whether anything changed (callers persist the result).
     pub fn migrate(&mut self) -> bool {
-        if self.config_version >= CONFIG_VERSION {
-            return false;
-        }
-        let legacy = self.audio.curve.clone();
-        let legacy_is_effective = !legacy.is_default();
-        if legacy_is_effective {
-            for device in &mut self.audio.devices {
-                if device.curve.is_default() {
-                    device.curve = legacy.clone();
+        let mut changed = false;
+        if self.config_version < CONFIG_VERSION {
+            let legacy = self.audio.curve.clone();
+            if !legacy.is_default() {
+                for device in &mut self.audio.devices {
+                    if device.curve.is_default() {
+                        device.curve = legacy.clone();
+                    }
                 }
             }
+            self.audio.curve = VolumeCurve::default();
+            self.config_version = CONFIG_VERSION;
+            changed = true;
         }
-        self.audio.curve = VolumeCurve::default();
-        self.config_version = CONFIG_VERSION;
-        true
+        let mut bound = false;
+        for device in &mut self.audio.devices {
+            if device.enabled {
+                if bound {
+                    device.enabled = false;
+                    changed = true;
+                }
+                bound = true;
+            }
+        }
+        changed
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -316,27 +295,10 @@ impl Config {
             anyhow::ensure!(!output.id.trim().is_empty() && outputs.insert(output.id.as_str()),
                 "输出设备的标识不能为空或重复");
         }
-        let mut ids = std::collections::HashSet::new();
-        let mut receiver_names = std::collections::HashSet::from([self.receiver.name.trim().to_lowercase()]);
-        let mut owners: std::collections::HashSet<_> = self.audio.devices.iter()
-            .filter(|device| device.enabled).map(|device| device.id.as_str()).collect();
-        for speaker in &self.audio.instances {
-            anyhow::ensure!(!speaker.id.is_empty() && speaker.id.len() <= 40
-                && speaker.id != "default" && speaker.id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-                && ids.insert(&speaker.id), "音箱实例标识无效或重复");
-            anyhow::ensure!(!speaker.name.trim().is_empty() && receiver_names.insert(speaker.name.trim().to_lowercase()),
-                "每个音箱实例都需要不同的接收名称");
-            anyhow::ensure!(outputs.contains(speaker.device_id.as_str()), "音箱实例指定的输出设备尚未配置");
-            anyhow::ensure!(owners.insert(&speaker.device_id),
-                "输出设备已被另一个接收器占用或未指定");
-        }
-        let mut names = std::collections::HashSet::new();
-        for group in &self.audio.output_groups {
-            anyhow::ensure!(!group.name.trim().is_empty() && names.insert(group.name.trim()),
-                "输出方案名称不能为空或重复");
-            anyhow::ensure!(!group.devices.is_empty() && group.devices.iter().all(|id| !id.is_empty()),
-                "输出方案至少需要一个音箱");
-        }
+        anyhow::ensure!(
+            self.audio.devices.iter().filter(|device| device.enabled).count() <= 1,
+            "只能关联一个音箱：请只启用一个输出设备"
+        );
         if !self.audio.curve.is_default() {
             self.audio.curve.validate().map_err(anyhow::Error::msg)?;
         }
@@ -485,6 +447,31 @@ mod tests {
         assert_eq!(second.audio.devices[1].curve, first.audio.devices[1].curve);
         let mut third = second.clone();
         assert!(!third.migrate(), "migration must report no change once on v2");
+    }
+
+    #[test]
+    fn upgrade_keeps_only_the_first_enabled_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"config_version":2,"audio":{"devices":[
+                {"id":"hw:a","enabled":true},
+                {"id":"hw:b","enabled":true},
+                {"id":"hw:c","enabled":false},
+                {"id":"hw:d","enabled":true}]}}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&path).expect("old multi-output config must still load");
+        let enabled: Vec<_> = cfg.audio.devices.iter()
+            .filter(|device| device.enabled).map(|device| device.id.as_str()).collect();
+        assert_eq!(enabled, vec!["hw:a"]);
+        assert_eq!(cfg.audio.devices.len(), 4, "disabled outputs keep their configuration");
+        // The demotion is persisted once, so the old file cannot resurrect it.
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.audio.devices.iter().filter(|d| d.enabled).count(), 1);
+        let mut again = saved.clone();
+        assert!(!again.migrate());
     }
 
     #[test]

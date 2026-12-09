@@ -81,14 +81,16 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
-          FUSIONPLAY_ABIS: arm64-v8a
+          # One universal APK carrying both 32-bit and 64-bit ARM engines so a
+          # single download installs on either kind of device.
+          FUSIONPLAY_ABIS: armeabi-v7a,arm64-v8a
         run: |
           flutter pub get --enforce-lockfile
           mkdir -p build/symbols
           flutter build apk --release --no-pub \
             --build-name="$VERSION" \
             --build-number="$VERSION_CODE" \
-            --target-platform android-arm64 \
+            --target-platform android-arm,android-arm64 \
             --obfuscate \
             --dart-define="FUSIONPLAY_VERSION=$VERSION" \
             --split-debug-info=build/symbols

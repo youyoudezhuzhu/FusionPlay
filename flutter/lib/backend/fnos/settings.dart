@@ -226,21 +226,9 @@ class _FnosSettingsState extends State<FnosSettings> {
   }
 
   Future<void> diagnostics() async {
-    final Uri? instanceStatus;
-    try {
-      instanceStatus = widget.location.pinned
-          ? widget.location.api('status')
-          : null;
-    } on FormatException {
-      return feedback('音箱地址无效，请从右下角重新选择音箱。');
-    }
     await showGlassDialog<void>(
       context: context,
-      builder: (_) => _Diagnostics(
-        api: api,
-        instanceStatus: instanceStatus,
-        export: exportLogs,
-      ),
+      builder: (_) => _Diagnostics(api: api, export: exportLogs),
     );
   }
 
@@ -360,14 +348,9 @@ Future<String?> _editValue(
 }
 
 class _Diagnostics extends StatefulWidget {
-  const _Diagnostics({
-    required this.api,
-    required this.instanceStatus,
-    required this.export,
-  });
+  const _Diagnostics({required this.api, required this.export});
 
   final Uri Function(String) api;
-  final Uri? instanceStatus;
   final Future<void> Function() export;
 
   @override
@@ -403,14 +386,10 @@ class _DiagnosticsState extends State<_Diagnostics> {
           body: {'level': newLevel},
         );
       }
-      final root = widget.api('status');
-      final instance = widget.instanceStatus;
       final results = await Future.wait([
-        fnosRequest(root),
+        fnosRequest(widget.api('status')),
         fnosRequest(widget.api('logs?lines=200')),
         fnosRequest(widget.api('diagnostics')),
-        if (instance != null)
-          fnosRequest(instance).catchError((Object _) => <String, dynamic>{}),
       ]);
       if (!mounted) return;
       setState(() {

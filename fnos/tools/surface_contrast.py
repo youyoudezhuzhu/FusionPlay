@@ -47,20 +47,18 @@ def measure(page, selectors):
 def check_contrast(page, base, out):
     results = {}
     for effects in [True, False]:
-        page.goto(base + "speakers.html?instance=default#rooms")
+        page.goto(base + "speakers.html#speaker")
         page.evaluate("value => fpSetEffects(value)", effects)
         for section, route, selectors in [
-            ("rooms","speakers.html?instance=default#rooms",["#back","#add-room",".room h2",".room .media"]),
-            ("bind","speakers.html?instance=room-1#new",["#bind-title","label[for=room-name]","#room-name"]),
-            ("outputs","speakers.html?instance=default#outputs",["#outputs-rooms","label[for=output-delay]"]),
-            ("curve","speakers.html?instance=room-1#curve",["#room-label",".axis","#readout","#modes [aria-pressed=true]"]),
-            ("update","update.html?instance=room-1",["#back","#release","#message"]),
-            ("confirm","speakers.html?instance=room-1#edit",["#confirm-title","#confirm-accept","button[value=cancel]"]),
+            ("speaker","speakers.html#speaker",["#back","#room-label","label[for=output-delay]"]),
+            ("curve","speakers.html#curve",["#curve-label",".axis","#readout","#modes [aria-pressed=true]"]),
+            ("update","update.html",["#back","#release","#message"]),
+            ("confirm","speakers.html#speaker",["#confirm-title","#confirm-accept","button[value=cancel]"]),
         ]:
             page.goto(base + route)
             page.wait_for_function("document.querySelector('#scene-art').naturalWidth>0")
             if section == "confirm":
-                page.locator("#remove-instance").click()
+                page.locator("#output-forget").click()
             if section == "curve":
                 page.locator(selectors[-1]).hover()
             page.evaluate("document.fonts.ready")
@@ -72,7 +70,7 @@ def check_contrast(page, base, out):
                 if section == "curve" and color == "white" and effects:
                     page.screenshot(path=out / "curve-white-hover.png")
                 css.evaluate("e=>e.remove()")
-    page.goto(base + "speakers.html?instance=room-1#curve")
+    page.goto(base + "speakers.html#curve")
     graph = page.locator("#graph")
     graph.wait_for(state="visible")
     for scheme in ["light", "dark"]:

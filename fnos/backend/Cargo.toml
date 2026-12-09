@@ -1,9 +1,9 @@
 [package]
 name = "fusionplay-fnos"
-version = "1.7.16"
+version = "1.7.17"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "FusionPlay fnOS host: AirPlay 2 + DLNA + MiPlay receiver with unified multi-device ALSA output"
+description = "FusionPlay fnOS host: AirPlay 2 + DLNA + MiPlay receiver with a selectable ALSA speaker"
 publish = false
 
 [lib]

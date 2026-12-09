@@ -4,16 +4,15 @@
 > 原则：复用 `src/AirPlayReceiver.Core` / `src/FusionPlay.MiPlaySdk`；只为"外部 PCM 输出"加最小钩子；
 > 所有 fnOS 代码放 `fnos/`；不改 Android 行为、不改 Android CI。
 
-## 音箱实例与播放页
+## 输出音箱与播放页
 
-父进程提供统一网关和实例目录。主接收器可向多只音箱输出同一条音流。每个独立音箱使用同一可执行文件启动子进程，拥有自己的协议身份、曲目、控制通道、解码器、仲裁器以及 ALSA 输出。妙播的 PCM 回调是进程级的，分进程保证它只写入当前音箱的音频引擎。下图描述一个接收器内部的数据流。
+fnOS 只运行一个接收器实例。相比 Android/Windows，它只多一件事：在音箱页选择要绑定的那一只输出设备，并调节这只设备的音量曲线。两者都直接写进同一份配置，不再启动子进程。
 
-- `GET /api/instances` 返回可用播放器标识、显示名、设备和默认目标。网页将选定目标写入地址栏。
-- `GET /api/instances/<id>/status`、`POST /api/instances/<id>/player` 和 `GET /api/instances/<id>/artwork/<filename>` 共用同一实例标识。父进程通过私有 Unix socket 转发独立音箱请求。
-- `POST /api/instances` 接收 `{name,device_id}`，保存绑定并启动接收器后返回其 ID。将主接收器的一只音箱转为独立输出时保留设备校准。
-- `PUT /api/instances/<id>/binding` 接收 `{name,device_id,original:{name,device_id}}`。名称与输出的变更保留实例 ID，后端校验原绑定和目标设备归属。校准保存在设备上。
-- `PUT /api/instances/<id>/curve` 接收 `{device_id,original,curve}`。在同一次配置写入中核对设备归属与原曲线。过期请求返回 409，保留已有设置。
-- `audio.instances` 保存稳定 ID、投送名称和声卡分配。配置校验拒绝同一设备重复分配；工作进程重启后从各自的数据目录恢复身份。额外音箱使用独立妙播控制与媒体发现端口，AirPlay 使用本地时钟回退，跨音箱播放进度可以独立变化。
+- `GET /api/instances` 保留给旧书签：返回 `{"default":"default","instances":[{id:"default",name,device_id}]}`，`device_id` 是当前启用（绑定）的设备，未绑定时为 `null`。
+- `/api/instances/<id>/status`、`/api/instances/<id>/player` 与 `/api/instances/<id>/artwork/<filename>` 一律解析到同一进程。
+- `POST /api/instances` 与 `PUT /api/instances/<id>/binding|curve` 返回 410：多音箱实例已移除。
+- `PUT /api/outputs` 保存 `{original,audio}`；`audio.devices` 中最多一个 `enabled` 设备，其余设备保留各自的曲线供切换时使用。
+- `PUT /api/calibration` 的 `devices:[{id,curve,...}]` 按设备保存曲线；`GET /api/calibration` 返回全部设备。
 
 ## 1. 进程与数据流
 

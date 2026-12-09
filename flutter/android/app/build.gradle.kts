@@ -12,10 +12,10 @@ plugins {
 val repositoryRoot = layout.projectDirectory.dir("../../..")
 val generatedNativeLibs = layout.buildDirectory.dir("generated/fusionPlayJniLibs")
 
-// Release builds default to a single 64-bit ABI: the universal APK bundled
-// three copies of the Flutter engine and the Rust core (~68 MB uncompressed),
-// which is unnecessary for modern phones/TVs. CI sets FUSIONPLAY_ABIS=arm64-v8a.
-// Local debug builds keep every ABI unless the environment says otherwise.
+// CI builds one universal APK containing the 32-bit and 64-bit ARM engines so
+// a single download installs on either kind of device (FUSIONPLAY_ABIS=
+// armeabi-v7a,arm64-v8a). The x86_64 emulator ABI is only for local debug
+// builds, which keep every ABI unless the environment says otherwise.
 val allAndroidAbis = listOf("armeabi-v7a", "arm64-v8a", "x86_64")
 val requestedAndroidAbis: List<String> = System.getenv("FUSIONPLAY_ABIS")
     ?.split(',', ';', ' ')

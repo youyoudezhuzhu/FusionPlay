@@ -187,10 +187,13 @@ assert d["gain_db"] == -3 and d["delay_ms"] == 12 and d["curve"]["kind"] == "cus
 x, y = d["curve"]["points"][1]
 assert x == 0.5 and math.isclose(y, 0.3, abs_tol=1e-6), d'
     if [ "$scenario" = orphan ]; then
+        # Legacy per-room bindings are ignored: exactly one receiver remains,
+        # and the old bookmarked default route still answers.
         curl -fsS "http://127.0.0.1:$TRIM_SERVICE_PORT/api/instances" | python3 -c '
 import json,sys
-assert {"id":"study","name":"Study","device_id":"mock:study"} in json.load(sys.stdin)["instances"]'
-        curl -fsS "http://127.0.0.1:$TRIM_SERVICE_PORT/api/instances/study/status" >/dev/null
+data = json.load(sys.stdin)
+assert data["default"] == "default" and len(data["instances"]) == 1, data'
+        curl -fsS "http://127.0.0.1:$TRIM_SERVICE_PORT/api/instances/default/status" >/dev/null
     fi
     bash "$new_cmd/main" stop
     sim_wait_port_free "$TRIM_SERVICE_PORT" || die "new service did not stop"

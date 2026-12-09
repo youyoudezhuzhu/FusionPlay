@@ -17,9 +17,9 @@ APK 里的 native 库已被 deflate 压缩（`useLegacyPackaging = true`），�
 
 ## 2. 本版优化
 
-1. **Release 只出 arm64-v8a**（`FUSIONPLAY_ABIS=arm64-v8a`，CI 用 `--target-platform android-arm64`）。
-   - 去掉 x86_64 和 armeabi-v7a 两套 Flutter/Rust/C++ 库。
-   - 预计 APK 从 31.8 MB 降到约 14 MB（arm64 单套 native 约 9.3 MB 压缩后 + 字体/资源/dex）。
+1. **Release 出 32/64 位通用 APK**（`FUSIONPLAY_ABIS=armeabi-v7a,arm64-v8a`，CI 用 `--target-platform android-arm,android-arm64`）。
+   - 相对三架构通用包只去掉 x86_64 一套 Flutter/Rust/C++ 库；32 位和 64 位设备共用同一个安装包和在线更新清单。
+   - 体积约为 arm64 单包的两倍（两套 native 库），仍显著低于原先的三架构包。
    - 这是体积最大的单一优化项。
 2. **字体子集化**：MiSans 从 4.3 MB 全量变量字体裁剪为 `MiSansUI.ttf`（约 2.1 MB，保留 4121 个字形：UI 固定文案 + GB2312 一级常用汉字 + ASCII）。动态歌曲名/歌词里的生僻字由 Android 系统字体 fallback 渲染，避免全量 CJK 字体占用。
 3. **移除未使用的 `media3-exoplayer-hls` 依赖**（应用只使用 ExoPlayer 播放网络音频/普通媒体，不构建 HLS source）。
@@ -28,12 +28,8 @@ APK 里的 native 库已被 deflate 压缩（`useLegacyPackaging = true`），�
 
 ## 3. 兼容性与后续
 
-- 默认 release 只包含 **arm64-v8a**；绝大多数 Android 手机和 Android TV 是 arm64，但 32 位设备需要：
-  ```powershell
-  .\\flutter\\tool\\build_universal.ps1 -Abis armeabi-v7a
-  ```
-  （或使用 `-Abis all` 构建兼容包）。这些包不会自动走 arm64 的在线更新清单，需单独分发。
-- 若后续要同时支持 32 位 OTA，需要把 release 改成按 ABI 拆 APK，并在 update-manifest 中增加 ABI 变体；这次只做了代码侧的单 ABI 构建配置，不改变更新协议。
+- Release 同时包含 **armeabi-v7a 和 arm64-v8a**，32 位和 64 位设备下载同一个 APK、走同一份在线更新清单，不需要额外分发。
+- x86_64 只在本地调试构建中保留（`-Abis all`），不进入发布包，也不需要更新协议按 ABI 拆分。
 - 字体子集对固定 UI 文案保持 MiSans 字形；极端生僻字/部分歌词字符会落到系统 fallback，属于体积与字体完整性的取舍。
 
 ## 4. 验证方式

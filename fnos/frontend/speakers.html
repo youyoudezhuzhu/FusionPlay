@@ -7,44 +7,26 @@
 <div class="scene" aria-hidden="true"><img id="scene-art" alt="" hidden></div>
 <header><div class="brand"><img src="player/fnos-mark.png" alt="">FusionPlay</div><a id="back" class="back" href="player/index.html">返回播放器 <span aria-hidden="true">↗</span></a></header>
 <main>
-<section id="rooms" hidden>
-<div class="heading"><h1>选择音箱</h1><a class="button" id="add-room">＋ 新建实例</a></div>
-<a id="manage-outputs" class="back">主接收器输出 ↗</a>
-<div class="room-grid" id="room-list"></div>
-</section>
-<section id="new" hidden>
-<h1 id="bind-title">新建实例</h1>
-<form class="card bind" id="bind-form">
-<label for="room-name">投送名称</label>
-<input id="room-name" maxlength="64" required placeholder="例如：客厅">
-<label for="bind-device">输出音箱</label><select id="bind-device" required></select>
-<p id="bind-hint"></p>
-<div class="footer"><button id="bind" class="primary">保存绑定</button></div>
-<button type="button" id="remove-instance" hidden>移除实例</button>
-</form></section>
-<section id="outputs" hidden>
-<div class="heading"><h1>主接收器输出</h1><a class="back" id="outputs-rooms">所有音箱 ↗</a></div>
+<section id="speaker">
+<div class="heading"><div><p class="context" id="room-label">正在读取音箱…</p><h1>输出音箱</h1></div><a class="back" href="#curve">音量响应 ↓</a></div>
+<p id="speaker-hint" class="hint">FusionPlay 只使用一个输出音箱。选择后保存即可切换。</p>
 <form class="card bind" id="outputs-form">
 <fieldset id="output-fields" disabled>
 <label for="output-select">输出音箱</label><select id="output-select"></select>
 <p id="output-owner"></p>
-<label><input type="checkbox" id="output-enable"> 用于主接收器</label>
+<label><input type="checkbox" id="output-enable"> 用作 FusionPlay 输出音箱</label>
 <label for="output-gain">响度平衡（dB）</label><input type="number" id="output-gain" min="-30" max="0" step="0.5">
 <label for="output-delay">同步延迟（ms）</label><input type="number" id="output-delay" min="0" max="2000" step="any">
 <label for="output-rate">设备采样率</label><select id="output-rate"></select>
-<div class="toolbar"><button type="button" id="output-test">测试音</button><button type="button" id="output-forget">移除设备</button></div>
+<div class="toolbar"><button type="button" id="output-test">测试音</button><button type="button" id="output-forget">移除设备</button><button type="button" id="output-refresh">刷新设备</button></div>
 </fieldset>
-<button type="button" id="output-refresh">刷新设备</button>
 <label for="output-level">全局输出音量（%）</label><input type="number" id="output-level" min="0" max="100" step="any" required>
 <label><input type="checkbox" id="output-mute"> 所有输出静音</label>
-<label for="group-name">输出方案</label><input id="group-name" maxlength="64" placeholder="方案名称">
-<button type="button" id="group-add">记录当前组合</button><div id="output-groups"></div>
 <div class="footer"><button id="outputs-save" class="primary" disabled>保存并应用</button></div>
 </form></section>
-<section id="curve" hidden>
-<div class="heading"><div><p class="context" id="room-label"></p><h1>音量响应</h1></div><a id="all-rooms" class="back">所有音箱 ↗</a></div>
-<p role="status" id="binding-result"></p>
-<div id="curve-device-row" class="device-row"><label for="curve-device">输出音箱</label><select id="curve-device"></select></div>
+<section id="curve">
+<div class="heading"><div><p class="context" id="curve-label"></p><h1>音量响应</h1></div><a class="back" href="#speaker">输出音箱 ↑</a></div>
+<p id="curve-note" class="hint"></p>
 <div id="editor" class="card editor" hidden>
 <div class="controls"><div class="small">响应模式</div><div id="modes" class="modes" role="group" aria-label="响应模式"></div>
 <div class="response"><label for="probe">音量映射预览</label><output for="probe" id="readout"></output><div class="probe-slider"><input type="range" id="probe" aria-label="预览发送端音量" min="0" max="100" value="50"></div></div>

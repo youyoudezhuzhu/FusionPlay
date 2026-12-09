@@ -5,13 +5,12 @@ const sdk = new TrimApp();
 const byId = id => document.getElementById(id);
 const pending = 'fusionplay.update.folder';
 const gateway = '/app/fusionplay-fnos/';
-let room = new URL(location.href).searchParams.get('instance');
 let selected = '';
 let release;
 let busy = false;
 
 function render() {
-  byId('back').href = 'player/index.html' + (room ? '?instance=' + encodeURIComponent(room) : '');
+  byId('back').href = 'player/index.html';
   byId('pick').hidden = !release;
   byId('save').hidden = !release || !selected;
   byId('directory').hidden = !selected;
@@ -36,8 +35,6 @@ function callback() {
       (result.method && result.method !== 'pickUserFile') || (result.appName && result.appName !== 'fusionplay-fnos')) {
     throw new Error('无法确认本次目录授权，请重新选择');
   }
-  room = request.room;
-  if (room) history.replaceState(null, '', '?instance=' + encodeURIComponent(room));
   if (result.status === 'success') {
     selected = result.path?.[0] || '';
   } else if (result.status !== 'cancel') {
@@ -77,7 +74,7 @@ byId('pick').onclick = async () => {
     await sdk.ready();
     if (sdk.isStandaloneWeb) {
       const state = Array.from(crypto.getRandomValues(new Uint32Array(4)), v => v.toString(16).padStart(8, '0')).join('');
-      sessionStorage.setItem(pending, JSON.stringify({state, room}));
+      sessionStorage.setItem(pending, JSON.stringify({state}));
       await sdk.openAppAuth('pickUserFile', {
         appName:'fusionplay-fnos', directory:true, state, redirectUri:gateway + 'update.html',
       }, {target:'_self'});
@@ -147,8 +144,8 @@ let refreshingArtwork = false;
 async function refreshArtwork() {
   if (refreshingArtwork || document.hidden) return;
   refreshingArtwork = true;
-  try { scene(await FP.api.status(room), room); }
-  catch (_) { scene(null, room); }
+  try { scene(await FP.api.status()); }
+  catch (_) { scene(null); }
   finally { refreshingArtwork = false; }
 }
 

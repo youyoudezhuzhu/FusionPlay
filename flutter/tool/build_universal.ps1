@@ -2,8 +2,8 @@ param(
     [string]$ToolsRoot = $env:FUSIONPLAY_TOOLS_ROOT,
     [string]$FlutterSdk,
     [string]$AndroidSdk,
-    [ValidateSet('arm64-v8a', 'armeabi-v7a', 'all')]
-    [string]$Abis = 'arm64-v8a'
+    [ValidateSet('release', 'arm64-v8a', 'armeabi-v7a', 'all')]
+    [string]$Abis = 'release'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,11 +88,13 @@ $fusionPlayVersionCode =
     [int]$Matches[1] * 10000 + [int]$Matches[2] * 100 + [int]$Matches[3]
 
 $env:FUSIONPLAY_ABIS = switch ($Abis) {
+    'release' { 'armeabi-v7a,arm64-v8a' }
     'all' { 'armeabi-v7a,arm64-v8a,x86_64' }
     'arm64-v8a' { 'arm64-v8a' }
     'armeabi-v7a' { 'armeabi-v7a' }
 }
 $targetPlatform = switch ($Abis) {
+    'release' { 'android-arm,android-arm64' }
     'all' { 'android-arm,android-arm64,android-x64' }
     'arm64-v8a' { 'android-arm64' }
     'armeabi-v7a' { 'android-arm' }

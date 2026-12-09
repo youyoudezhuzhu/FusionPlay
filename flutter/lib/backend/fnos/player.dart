@@ -57,9 +57,6 @@ class _Receiver extends StatefulWidget {
 
 class _ReceiverState extends State<_Receiver> {
   var location = SpeakerPlayerLocation(Uri.base);
-  Map<String, String> speakers = const {};
-  bool loadingSpeakers = false;
-  bool get missing => speakers.isNotEmpty && !speakers.containsKey(location.id);
 
   AppState state = const AppState(controls: PlaybackControls.none);
   Timer? timer;
@@ -70,7 +67,6 @@ class _ReceiverState extends State<_Receiver> {
   @override
   void initState() {
     super.initState();
-    if (location.pinned) refreshSpeakers();
     refresh();
     if (location.page.fragment == '/settings') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -83,41 +79,12 @@ class _ReceiverState extends State<_Receiver> {
     }
   }
 
-  Future<void> refreshSpeakers() async {
-    if (loadingSpeakers) return;
-    loadingSpeakers = true;
-    try {
-      final catalog = await fnosRequest(location.catalog);
-      final next = {
-        for (final item in catalog['instances'] as List)
-          item['id'] as String: item['name'] as String,
-      };
-      if (!mounted) return;
-      final resolved = location.resolveDefault(
-        catalog['default'] as String?,
-        next.keys,
-      );
-      if (!location.pinned && resolved.pinned) {
-        _pin(resolved.page.toString().toJS);
-      }
-      setState(() {
-        location = resolved;
-        speakers = next;
-      });
-      _setTabName((speakers[location.id] ?? '音箱不可用').toJS);
-    } catch (_) {
-      // Opening the menu retries discovery. The pinned receiver can still play.
-    } finally {
-      loadingSpeakers = false;
-    }
-  }
-
   Future<void> refresh() async {
     try {
-      if (!location.pinned) await refreshSpeakers();
       if (!mounted) return;
       final json = await fnosRequest(location.api('status'));
       if (!mounted) return;
+      _setTabName(((json['receiver_name'] as String?) ?? 'FusionPlay').toJS);
       final source = json['current_source'] as String?;
       final media = source == null ? const {} : json['media'] as Map;
       final protocol = json['protocols'][source];
@@ -164,7 +131,6 @@ class _ReceiverState extends State<_Receiver> {
           volume = false;
           state = const AppState(controls: PlaybackControls.none);
         });
-        refreshSpeakers();
       }
     } finally {
       if (mounted) timer = Timer(const Duration(seconds: 1), refresh);
@@ -223,7 +189,6 @@ class _ReceiverState extends State<_Receiver> {
     final trigger = forSpeakers ? speakerKey : menuKey;
     final box = trigger.currentContext?.findRenderObject();
     if (box is! RenderBox || stage != null) return;
-    refreshSpeakers();
     setState(() {
       speakerMenu = forSpeakers;
       anchor = box.localToGlobal(Offset.zero) & box.size;
@@ -237,9 +202,7 @@ class _ReceiverState extends State<_Receiver> {
     }
   }
 
-  Uri get updatePage => location.root
-      .resolve('update.html')
-      .replace(queryParameters: location.page.queryParameters);
+  Uri get updatePage => location.root.resolve('update.html');
 
   void openSettings() {
     setState(() {
@@ -343,7 +306,7 @@ class _ReceiverState extends State<_Receiver> {
                                         vertical: 6,
                                       ),
                                       child: Text(
-                                        '飞牛音箱',
+                                        '输出音箱',
                                         style: TextStyle(color: Colors.white),
                                       ),
                                     ),
@@ -388,14 +351,9 @@ class _ReceiverState extends State<_Receiver> {
                         if (speakerMenu) ...[
                           FusionMenuItem(
                             icon: const Icon(Icons.speaker_group_rounded),
-                            label: '切换音箱',
-                            onSelected: () => closeMenu(location.speakerPicker),
-                          ),
-                          FusionMenuItem(
-                            icon: const Icon(Icons.add_rounded),
-                            label: '新建实例',
+                            label: '选择音箱',
                             onSelected: () =>
-                                closeMenu(location.createInstance),
+                                closeMenu(location.speakerPage('speaker')),
                           ),
                         ] else ...[
                           FusionMenuItem(
@@ -444,9 +402,9 @@ class _ReceiverState extends State<_Receiver> {
                 if (offline)
                   Align(
                     alignment: Alignment.bottomCenter,
-                    child: Text(
-                      missing ? '此音箱已移除，请在右下角切换音箱' : '接收器连接中断，正在重连',
-                      style: const TextStyle(color: Colors.white),
+                    child: const Text(
+                      '接收器连接中断，正在重连',
+                      style: TextStyle(color: Colors.white),
                     ),
                   ),
               ],

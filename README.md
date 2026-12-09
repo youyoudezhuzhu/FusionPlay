@@ -38,7 +38,7 @@ tools/                  图标、抓包和诊断辅助工具
 docs/                   平台与协议说明
 ```
 
-三端在同一分支维护。播放协议改动集中在 `src/`。Android 和 Windows 通过各自的控制器向同一个 `FusionPlayHome` 提供状态。飞牛通过 Flutter Web 使用同一个 `PlayerView`、歌词布局、封面背景和菜单动效。右上角「设置」提供接收管理和诊断。飞牛播放器右下角提供「切换音箱」和「新建实例」，音箱分配和校准在音箱页面管理。选定输出并保存绑定后即可调节这只音箱的音量曲线。每个实例的播放地址可单独收藏或在新标签页打开。播放器的 HTTP 适配器位于 `flutter/lib/backend/fnos/`。
+三端在同一分支维护。播放协议改动集中在 `src/`。Android 和 Windows 通过各自的控制器向同一个 `FusionPlayHome` 提供状态。飞牛通过 Flutter Web 使用同一个 `PlayerView`、歌词布局、封面背景和菜单动效。右上角「设置」提供接收管理和诊断。飞牛播放器右下角提供「选择音箱」，音箱绑定和校准在音箱页管理。飞牛只运行一个接收器实例，选定一只输出并保存后即可调节这只音箱的音量曲线。播放器的 HTTP 适配器位于 `flutter/lib/backend/fnos/`。
 
 接手时的分支基线、源码入口、回归测试、统一发布和真机待验事项见[跨平台维护与交接](docs/CROSS_PLATFORM_MAINTENANCE.md)。
 
@@ -82,15 +82,15 @@ Rust 模块可分别运行 `cargo test` 和 `cargo clippy`。Android 原生库�
 ## 构建 Android APK
 
 ```powershell
-# 默认：只构建 arm64-v8a，安装包约 14 MB
+# 默认（release）：32 + 64 位通用包，与 CI 发布配置一致
 .\flutter\tool\build_universal.ps1
-# 需要兼容 32 位设备时：
-.\flutter\tool\build_universal.ps1 -Abis armeabi-v7a
-# 需要包含所有 ABI 的调试/兼容包：
+# 只要 64 位（体积更小，仅自用）：
+.\flutter\tool\build_universal.ps1 -Abis arm64-v8a
+# 需要包含所有 ABI（含 x86_64 模拟器）的调试/兼容包：
 .\flutter\tool\build_universal.ps1 -Abis all
 ```
 
-脚本读取根目录 `VERSION`，计算 Android `versionCode`，按 `-Abis` 选择 ABI，并将 APK 与 Dart 混淆符号保存到 `artifacts/releases/`。该目录不进入版本控制。默认单 ABI 是为了避免把三份 Flutter engine 和 Rust core 打进安装包；32 位设备请用 `-Abis armeabi-v7a` 单独构建。
+脚本读取根目录 `VERSION`，计算 Android `versionCode`，按 `-Abis` 选择 ABI，并将 APK 与 Dart 混淆符号保存到 `artifacts/releases/`。该目录不进入版本控制。发布时间使用 32/64 位通用包，让两种设备共用同一份安装包和更新清单；只有自用构建才建议裁到单一 ABI。
 
 当前 Release 配置在没有私有签名配置时使用 Android 调试签名，公开发布商店版本前应替换为自己的安全签名流程，且不得提交密钥文件。
 

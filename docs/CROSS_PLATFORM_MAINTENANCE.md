@@ -22,7 +22,7 @@ Windows 与飞牛各有一个 `backend/src/dlna_player.rs`。媒体下载、HTTP
 
 ## 飞牛专项
 
-- 桌面入口进入共享播放器。右上角三点菜单打开共享设置、诊断和更新，右下角飞牛菜单进入音箱切换、新建实例。音箱页负责绑定、校准和曲线。独立实例使用固定 ID，改名或重绑后仍可从原播放地址进入。检查实例隔离时应同时比对音频、封面、歌词和控制请求。
+- 桌面入口进入共享播放器。右上角三点菜单打开共享设置、诊断和更新，右下角飞牛菜单进入音箱页。飞牛只有一个接收器实例：音箱页负责选择唯一输出音箱，并保存这只设备的校准和曲线。旧的多实例书签统一落到当前接收器。
 - `fnos/frontend/index.html` 仅负责兼容旧书签。FPK 构建列出允许复制的 Web 文件，`check-fpk.sh` 会拒绝旧后台资源。共享主题值在 `flutter/lib/theme/fusion_theme.dart` 修改，运行 `python3 tools/sync_web_theme.py` 更新 CSS。
 - 排查启动或升级时，先看包架构、`/healthz`、`app.log` 和 `fusionplay.log`，比对覆盖安装前后的配置和实例。使用同架构升级测试。FPK 安装、服务状态、音频组权限、真实声卡和数据目录详见安装文档。[界面入口](../fnos/UI-STRUCTURE.md) · [飞牛安装与升级](../fnos/INSTALL.md) · [验证记录](../fnos/VERIFICATION.md)
 
@@ -41,14 +41,14 @@ python3 tools/sync_web_theme.py --check
 (cd flutter && flutter pub get --enforce-lockfile && flutter analyze --no-pub && flutter test --no-pub)
 ```
 
-- 飞牛浏览器交互回归用 `CHROMIUM=/usr/bin/chromium python3 fnos/tools/test-curve-page.py`，需要 Python Playwright。并发投送使用 `fnos/tools/test-speaker-instances.py`，支持指定接收器数量及 MP3 断流对照。完整命令见飞牛验证记录。
+- 飞牛浏览器交互回归用 `CHROMIUM=/usr/bin/chromium python3 fnos/tools/test-curve-page.py`，需要 Python Playwright。组播发现可用 `fnos/tools/test-speaker-discovery.py`。完整命令见飞牛验证记录。
 - Flutter Web 验证从 `flutter/` 运行 `flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none -t lib/backend/fnos/player.dart`。Android 渲染验收使用 Android 实机，浏览器截图用于核对 Web 端。
 - PR 检查见 [shared-platform-checks.yml](../.github/workflows/shared-platform-checks.yml)。飞牛 CI 还会检查 FPK 两种架构，并模拟安装、启动、停止及同架构原地升级。使用 null 音频后端的结果只覆盖软件链路，实体声卡和真实客户端需要另测。
 
 ## 发版与在线更新
 
 1. 发布前核对当前分支、目标提交、最近正式版和已有标签。同步修改根 `VERSION`、`INSTALLER_VERSION`、`flutter/pubspec.yaml`、`flutter/lib/ui/settings_view.dart` 的默认版本、飞牛 `manifest`、飞牛与 Windows 的 `Cargo.toml` 和 `Cargo.lock`。更新 `docs/update/android/notes.md`。Android 版本码按 `major × 10000 + minor × 100 + patch` 计算，Windows 文件版本为四段。
-2. 从确认的统一分支提交推送单个 `vX.Y.Z` 标签。[统一发布工作流](../.github/workflows/release.yml) 构建 Android ARM64 APK、Windows x64 EXE 和便携 ZIP、飞牛 x64 FPK 和 ARM64 FPK。四个安装包齐全后发布同一份 Release。Android 正式包使用已有签名，签名密钥由 GitHub Actions Secrets 管理。
+2. 从确认的统一分支提交推送单个 `vX.Y.Z` 标签。[统一发布工作流](../.github/workflows/release.yml) 构建 Android 通用 APK（32/64 位）、Windows x64 EXE 和便携 ZIP、飞牛 x64 FPK 和 ARM64 FPK。四个安装包齐全后发布同一份 Release。Android 正式包使用已有签名，签名密钥由 GitHub Actions Secrets 管理。
 3. Release 发布后确认 [Android Pages 工作流](../.github/workflows/android-pages.yml) 成功。比较 Release 的 `update-manifest.json`、[Pages 清单](https://youyoudezhuzhu.github.io/FusionPlay/update/android/stable.json) 与 [raw 清单](https://raw.githubusercontent.com/youyoudezhuzhu/FusionPlay/main/updates/android/stable.json)。核对版本码、`source_commit`、APK 大小、SHA-256 和签名指纹，实际下载一次 Pages APK。Pages 失败可使用 `gh workflow run android-pages.yml --ref main -f tag=vX.Y.Z` 重试同步。
 4. 核对公开 Release 的资产完整性、两个 FPK 的版本和架构。Windows 让用户选择目标目录下载，飞牛通过 NAS 文件夹授权保存对应架构 FPK，之后由用户安装。旧版 Windows 或飞牛如果只识别旧的分平台标签，应从统一 Release 手动覆盖升级一次。发版记录包含版本标签、提交、Release、Pages 和真机验收范围。
 

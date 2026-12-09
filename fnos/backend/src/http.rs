@@ -19,7 +19,6 @@ use crate::state::SharedState;
 use crate::volume::{CurveKind, VolumeCurve};
 
 pub struct HttpApp {
-    pub instances: Option<Arc<crate::instances::SpeakerSupervisor>>,
     pub config_path: PathBuf,
     pub config: RwLock<Config>,
     pub state: SharedState,
@@ -43,9 +42,6 @@ impl HttpApp {
         next.validate()?;
         let apply = |cfg: &Config| -> Result<()> {
             self.engine.configure(cfg.audio.clone())?;
-            if let Some(supervisor) = &self.instances {
-                supervisor.apply(cfg)?;
-            }
             if let Some(hosts) = self.protocols.lock().unwrap().as_ref() {
                 hosts.restart(cfg)?;
             }
@@ -60,24 +56,6 @@ impl HttpApp {
         }
         *current = next.clone();
         Ok(next)
-    }
-
-    fn assign_output(&self, cfg: &mut Config, device_id: &str, owner: Option<&str>) -> Result<()> {
-        if let Some(other) = cfg.audio.instances.iter()
-            .find(|s| s.device_id == device_id && Some(s.id.as_str()) != owner)
-        {
-            anyhow::bail!("这只音箱已绑定「{}」", other.name);
-        }
-        if let Some(device) = cfg.audio.devices.iter_mut().find(|d| d.id == device_id) {
-            device.enabled = false;
-        } else {
-            let device = self.engine.devices().into_iter().find(|d| d.id == device_id)
-                .context("未找到此输出设备，请刷新设备列表")?;
-            cfg.audio.devices.push(crate::config::DeviceSetting {
-                id: device.id, name: device.name, enabled: false, ..Default::default()
-            });
-        }
-        Ok(())
     }
 
     pub fn snapshot(&self) -> Config {
@@ -102,12 +80,8 @@ pub fn start(
         let listener = std::os::unix::net::UnixListener::bind(&path)
             .with_context(|| format!("无法绑定 Unix socket {}", path.display()))?;
         use std::os::unix::fs::PermissionsExt;
-        let mode = if std::env::var_os(crate::instances::PORT_OFFSET).is_some() {
-            0o600
-        } else {
-            0o666 // fnOS unified gateway
-        };
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        // fnOS unified gateway socket.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
         let app = Arc::clone(&app);
         handles.push(
             std::thread::Builder::new()
@@ -151,7 +125,7 @@ fn serve_unix(mut stream: std::os::unix::net::UnixStream, app: Arc<HttpApp>) -> 
     let request = read_request(&mut stream)?;
     if request.path == format!("{}/api/update/save", app.gateway_prefix) && request.method == "POST" {
         let uid = request.uid.filter(|&uid| crate::update::authentic_user(&stream, uid));
-        if !request.update_json || uid.is_none() || std::env::var_os(crate::instances::PORT_OFFSET).is_some() {
+        if !request.update_json || uid.is_none() {
             return write_response(&mut stream, 403, "text/plain; charset=utf-8", "请通过飞牛统一网关登录后再选择保存目录".as_bytes(), &[]);
         }
         stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
@@ -314,65 +288,6 @@ fn request_json(request: &Request) -> Result<Value> {
     serde_json::from_slice(&request.body).context("请求体不是合法 JSON")
 }
 
-/// Send a gateway/supervisor-selected route to a private worker. The caller
-/// constructs the route and no client-supplied headers are forwarded.
-pub(crate) fn request_worker(
-    socket: &Path,
-    method: &str,
-    route: &str,
-    body: &[u8],
-) -> Result<(u16, String, Vec<u8>)> {
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-    let mut stream = UnixStream::connect(socket)?;
-    let timeout = Some(Duration::from_secs(if method == "PUT" { 15 } else { 5 }));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    write!(stream, "{method} {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
-    stream.write_all(body)?;
-
-    // Worker HTTP always sends a length and closes the socket. Bound the
-    // response even for cover art; preserve raw image bytes without decoding.
-    let limit = 16 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    stream.take(limit + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() as u64 <= limit, "实例响应过大");
-    let end = find_subslice(&bytes, b"\r\n\r\n").context("实例响应不完整")?;
-    let mut lines = std::str::from_utf8(&bytes[..end])?.split("\r\n");
-    let status = lines.next().and_then(|line| line.split_whitespace().nth(1))
-        .context("缺少响应状态")?.parse::<u16>()?;
-    let mut length = None;
-    let mut mime = "application/octet-stream".to_owned();
-    for line in lines {
-        let Some((key, value)) = line.split_once(':') else { continue };
-        if key.eq_ignore_ascii_case("Content-Length") {
-            length = Some(value.trim().parse::<usize>()?);
-        } else if key.eq_ignore_ascii_case("Content-Type") {
-            mime = value.trim().to_owned();
-        }
-    }
-    let payload = bytes.split_off(end + 4);
-    anyhow::ensure!(Some(payload.len()) == length, "实例响应长度不符");
-    Ok((status, mime, payload))
-}
-
-fn forward_instance(
-    app: &HttpApp,
-    id: &str,
-    method: &str,
-    route: &str,
-    body: &[u8],
-    respond: &mut dyn FnMut(u16, &str, &[u8], &[(&str, &str)]) -> Result<()>,
-) -> Result<()> {
-    let reply = app.instances.as_ref().and_then(|supervisor| supervisor.socket(id))
-        .context("实例未启动")
-        .and_then(|socket| request_worker(&socket, method, route, body));
-    match reply {
-        Ok((status, mime, bytes)) => respond(status, &mime, &bytes, &[]),
-        Err(err) => respond_error(respond, 503, &format!("输出实例暂不可用：{err}")),
-    }
-}
-
 fn handle(
     request: Request,
     respond: &mut dyn FnMut(u16, &str, &[u8], &[(&str, &str)]) -> Result<()>,
@@ -398,105 +313,36 @@ fn handle(
     }
     let method = request.method.clone();
     let method = method.as_str();
+    // Compatibility for bookmarks and the Flutter player that still address the
+    // receiver as `/api/instances/<id>/...`: there is exactly one instance, so
+    // every id resolves to this process.
     if let Some(scoped) = path.strip_prefix("/api/instances/") {
-        let Some((id, target)) = scoped.split_once('/') else {
+        let Some((_id, target)) = scoped.split_once('/') else {
             return respond_error(respond, 404, "未知实例接口");
         };
-        if method == "PUT" && target == "binding" {
-            #[derive(serde::Deserialize)]
-            struct Binding { name: String, device_id: String }
-            #[derive(serde::Deserialize)]
-            struct Edit { name: String, device_id: String, original: Binding }
-            let result = serde_json::from_slice::<Edit>(&request.body).map_err(anyhow::Error::from)
-                .and_then(|edit| app.update_config(|cfg| {
-                    let index = cfg.audio.instances.iter().position(|room| room.id == id)
-                        .context("独立实例已移除，请刷新音箱列表")?;
-                    let room = &cfg.audio.instances[index];
-                    anyhow::ensure!(room.name == edit.original.name && room.device_id == edit.original.device_id,
-                        "此实例的名称或输出已改变，请重新加载");
-                    app.assign_output(cfg, &edit.device_id, Some(id))?;
-                    let room = &mut cfg.audio.instances[index];
-                    room.name = edit.name.trim().to_owned();
-                    room.device_id = edit.device_id;
-                    Ok(())
-                }));
-            return match result {
-                Ok(_) => respond_json(respond, json!({"id":id})),
-                Err(error) => respond_error(respond, 409, &error.to_string()),
-            };
-        }
-        if method == "PUT" && target == "curve" {
-            #[derive(serde::Deserialize)]
-            struct Edit { device_id: String, curve: VolumeCurve, original: VolumeCurve }
-            let result = serde_json::from_slice::<Edit>(&request.body).map_err(anyhow::Error::from)
-                .and_then(|edit| app.update_config(|cfg| {
-                    let dedicated = cfg.audio.instances.iter()
-                        .any(|room| room.id == id && room.device_id == edit.device_id);
-                    let device = cfg.audio.devices.iter_mut().find(|d| d.id == edit.device_id)
-                        .context("输出设备已移除")?;
-                    anyhow::ensure!(dedicated || (id == "default" && device.enabled),
-                        "音箱绑定已改变，请重新打开实例");
-                    anyhow::ensure!(device.curve == edit.original,
-                        "曲线已在其他页面更新，请重新加载");
-                    edit.curve.validate().map_err(anyhow::Error::msg)?;
-                    device.curve = edit.curve;
-                    Ok(())
-                }));
-            return match result {
-                Ok(_) => respond_json(respond, json!({"ok":true})),
-                Err(error) => respond_error(respond, 409, &error.to_string()),
-            };
-        }
         let route = match (method, target) {
             ("GET", "status") | ("POST", "player") => format!("/api/{target}"),
             ("GET", art) if art.strip_prefix("artwork/").is_some_and(artwork_filename) => format!("/{art}"),
+            ("PUT", "binding") | ("PUT", "curve") => {
+                return respond_error(respond, 410, "多音箱实例已移除：请在音箱页选择输出设备")
+            }
             _ => return respond_error(respond, 404, "未知实例接口"),
         };
-        if id != "default" {
-            let cfg = app.config.read().unwrap();
-            if !cfg.audio.instances.iter().any(|instance| instance.id == id) {
-                return respond_error(respond, 404, "输出实例不存在");
-            }
-            return forward_instance(&app, id, method, &route, &request.body, respond);
-        }
-        if !app.config.read().unwrap().has_primary() {
-            return respond_error(respond, 404, "默认接收器未分配输出");
-        }
         path = route;
     }
     match (method, path.as_str()) {
         ("POST", "/api/instances") => {
-            #[derive(serde::Deserialize)]
-            struct Create { name: String, device_id: String }
-            let id = format!("speaker-{:x}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?.as_nanos());
-            let result = serde_json::from_slice::<Create>(&request.body).map_err(anyhow::Error::from)
-                .and_then(|create| app.update_config(|cfg| {
-                    app.assign_output(cfg, &create.device_id, None)?;
-                    cfg.audio.instances.push(crate::config::SpeakerInstance {
-                        id: id.clone(), name: create.name.trim().to_owned(), device_id: create.device_id
-                    });
-                    Ok(())
-                }));
-            return match result {
-                Ok(_) => respond_json(respond, json!({"id":id})),
-                Err(error) => respond_error(respond, 409, &error.to_string()),
-            };
+            respond_error(respond, 410, "多音箱实例已移除：请在音箱页选择输出设备")
         }
         ("GET", "/api/instances") => {
+            // One receiver bound to at most one speaker. `default` stays the
+            // stable id so existing player URLs keep working.
             let cfg = app.config.read().unwrap();
-            let mut devices = cfg.audio.devices.iter().filter(|device| device.enabled);
-            let first = devices.next().map(|device| &device.id);
-            let sole_output = if devices.next().is_none() { first } else { None };
-            let mut instances = Vec::new();
-            let default = if cfg.has_primary() {
-                instances.push(json!({"id":"default","name":cfg.receiver.name,"device_id":sole_output}));
-                "default"
-            } else {
-                cfg.audio.instances.first().map(|s| s.id.as_str()).unwrap_or("default")
-            };
-            instances.extend(cfg.audio.instances.iter().map(|s| json!(s)));
-            respond_json(respond, json!({"default": default,"instances": instances}))
+            let device = cfg.bound_device().map(|d| d.id.clone());
+            respond_json(respond, json!({
+                "default": "default",
+                "instances": [{"id":"default","name":cfg.receiver.name,"device_id":device}],
+            }))
         }
         ("GET", "/healthz") => respond_json(&mut *respond, json!({
             "status": "ok",
@@ -617,10 +463,6 @@ fn handle(
         ("POST", "/api/devices/test") => match request_json(&request) {
             Ok(value) => {
                 let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let cfg = app.config.read().unwrap();
-                if let Some(owner) = cfg.audio.instances.iter().find(|speaker| speaker.device_id == id) {
-                    return forward_instance(&app, &owner.id, method, "/api/devices/test", &request.body, respond);
-                }
                 match app.engine.test_tone(id) {
                     Ok(()) => respond_json(&mut *respond, json!({"ok": true})),
                     Err(error) => respond_error(&mut *respond, 400, &format!("{error:#}")),
@@ -760,7 +602,7 @@ fn handle(
         ("POST", "/api/update/save") => respond_error(respond, 403, "请通过飞牛桌面或统一网关选择 NAS 保存目录"),
         ("GET", "/api/logs/export") => {
             let file = logging::path().context("日志未初始化")?;
-            let report = logging::export_report(file.parent().context("日志目录无效")?, &app.snapshot().audio.instances);
+            let report = logging::export_report(file.parent().context("日志目录无效")?);
             respond_json(respond, json!({"report": report}))
         }
         ("GET", "/api/logs") => {
@@ -885,34 +727,3 @@ pub fn curve_label(kind: CurveKind) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod instance_proxy_tests {
-    use super::*;
-    use std::os::unix::net::UnixListener;
-
-    #[test]
-    fn worker_proxy_preserves_binary_art_and_player_error_status() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("worker.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_request(&mut stream).unwrap();
-            assert_eq!(request.path, "/artwork/cover-art-aaaaaaaaaaaaaaaa.jpg");
-            write_response(&mut stream, 200, "image/jpeg", &[0xff, 0xd8, 0xff], &[]).unwrap();
-            drop(stream);
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_request(&mut stream).unwrap();
-            assert_eq!(request.method, "POST");
-            assert_eq!(request.path, "/api/player");
-            assert_eq!(&request.body, br#"{"source":"airplay"}"#);
-            write_response(&mut stream, 409, "application/json", br#"{"ok":false}"#, &[]).unwrap();
-        });
-        let art = request_worker(&path, "GET", "/artwork/cover-art-aaaaaaaaaaaaaaaa.jpg", &[]).unwrap();
-        assert_eq!(art, (200, "image/jpeg".into(), vec![0xff, 0xd8, 0xff]));
-        let result = request_worker(&path, "POST", "/api/player", br#"{"source":"airplay"}"#).unwrap();
-        assert_eq!(result.0, 409);
-        assert_eq!(result.2, br#"{"ok":false}"#);
-        handle.join().unwrap();
-    }
-}
