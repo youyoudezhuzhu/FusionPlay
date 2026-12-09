@@ -3637,11 +3637,15 @@ impl Read for CachedSource {
         if buffer.is_empty() {
             return Ok(0);
         }
-        if self.read_pos < self.window_start {
+        // A short forward jump is drained (those bytes are the video samples
+        // the demuxer skips anyway), but a longer one — a user seek into a
+        // later part of the file — is cheaper as one `Range` reconnect than as
+        // tens of MB of discarded video data.
+        if self.read_pos < self.window_start
+            || self.read_pos.saturating_sub(self.window_end()) > SEEK_DRAIN_BYTES
+        {
             self.restart_at(self.read_pos)?;
         }
-        // A forward jump beyond the window is drained, not reconnected: those
-        // bytes are the video samples the demuxer would read next anyway.
         while self.read_pos > self.window_end() {
             if self.fill()? == 0 {
                 return Ok(0);
