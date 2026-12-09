@@ -137,9 +137,20 @@ const LEGACY_USER_AGENT: &str = concat!("FusionPlay-Windows/", env!("FUSIONPLAY_
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 
-/// Fixed `MediaSourceStream` ring size. This is the only non-trivial download
-/// buffer: the body is pulled through it on demand, never accumulated.
-const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+/// Fixed `MediaSourceStream` ring size. Symphonia serves `isomp4` sample reads
+/// from this buffer; a video container interleaves audio and video samples, so
+/// a small ring forced a network seek for most packets. 2 MiB covers the
+/// interleaving distance at normal video bitrates.
+const STREAM_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Forward seeks shorter than this are served by draining the open stream
+/// instead of issuing a new `Range` request (one TCP/TLS handshake each).
+const SEEK_DRAIN_BYTES: u64 = 1024 * 1024;
+
+/// Transport counters for the mid-playback health log (underrun diagnosis).
+static HTTP_READS: AtomicU64 = AtomicU64::new(0);
+static HTTP_READ_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static HTTP_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 
 /// Hard memory budget for the streaming path.
 const MAX_STREAM_MEMORY_BYTES: usize = 8 * 1024 * 1024;
@@ -1031,6 +1042,12 @@ fn decode_and_play(
     let mut last_state_update = Instant::now();
     let mut last_health = Instant::now();
     let mut observed_underruns = engine.status().underruns;
+    let mut observed_http = (
+        HTTP_READS.load(Ordering::Relaxed),
+        HTTP_READ_WAIT_US.load(Ordering::Relaxed),
+        HTTP_RECONNECTS.load(Ordering::Relaxed),
+        bytes.load(Ordering::Relaxed),
+    );
     let mut announced_playing = false;
     let mut pacer = PcmPacer::new();
     let started = Instant::now();
@@ -1224,16 +1241,27 @@ fn decode_and_play(
             last_health = Instant::now();
             let underruns = engine.status().underruns;
             if underruns > observed_underruns {
+                let current = (
+                    HTTP_READS.load(Ordering::Relaxed),
+                    HTTP_READ_WAIT_US.load(Ordering::Relaxed),
+                    HTTP_RECONNECTS.load(Ordering::Relaxed),
+                    bytes.load(Ordering::Relaxed),
+                );
                 tracing::warn!(
                     target: "dlna",
                     underruns,
                     new_underruns = underruns - observed_underruns,
                     output_frames = summary.output_frames,
                     queued_ms = engine.output_latency_millis() as u64,
-                    bytes_read = bytes.load(Ordering::Relaxed),
+                    bytes_read = current.3,
+                    bytes_since_last = current.3.saturating_sub(observed_http.3),
+                    http_reads = current.0.saturating_sub(observed_http.0),
+                    http_wait_ms = (current.1.saturating_sub(observed_http.1)) / 1_000,
+                    http_reconnects = current.2.saturating_sub(observed_http.2),
                     "DLNA 输出欠载（音频缓冲被耗尽）"
                 );
                 observed_underruns = underruns;
+                observed_http = current;
             }
         }
     }
@@ -2927,7 +2955,14 @@ impl HttpBody {
             if self.abort.aborted() {
                 return Err(aborted_error());
             }
-            match self.reader.read(buffer) {
+            let started = Instant::now();
+            let outcome = self.reader.read(buffer);
+            HTTP_READS.fetch_add(1, Ordering::Relaxed);
+            HTTP_READ_WAIT_US.fetch_add(
+                started.elapsed().as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            match outcome {
                 Ok(read) => return Ok(read),
                 Err(error) if retryable_io(&error) => {
                     if Instant::now() >= deadline {
@@ -3156,6 +3191,7 @@ impl HttpSource {
 
     /// Reopen the HTTP stream at `target` with a `Range: bytes=target-` request.
     fn refresh_from(&mut self, target: u64) -> io::Result<()> {
+        HTTP_RECONNECTS.fetch_add(1, Ordering::Relaxed);
         let established = establish_http(
             &self.context.url,
             self.context.timeout,
@@ -3267,6 +3303,13 @@ impl Seek for HttpSource {
         }
         if target == self.position {
             return Ok(target);
+        }
+        // Container demuxing ping-pongs between nearby audio/video samples.
+        // Draining the open response avoids a fresh TCP+TLS handshake for
+        // every such jump; only long or backward seeks reconnect.
+        if target > self.position && target - self.position <= SEEK_DRAIN_BYTES {
+            self.skip_bytes(target)?;
+            return Ok(self.position);
         }
         self.refresh_from(target)?;
         Ok(self.position)
