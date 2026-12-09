@@ -547,6 +547,10 @@ impl ProtocolHosts {
                         .get("artwork_url")
                         .and_then(|v| v.as_str())
                         .unwrap_or(""),
+                    didl_fields = value
+                        .get("didl_fields")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
                     lyrics_chars = value
                         .get("lyrics_text")
                         .and_then(|v| v.as_str())

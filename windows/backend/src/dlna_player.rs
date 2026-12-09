@@ -137,24 +137,35 @@ const LEGACY_USER_AGENT: &str = concat!("FusionPlay-Windows/", env!("FUSIONPLAY_
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 
-/// Fixed `MediaSourceStream` ring size. Symphonia serves `isomp4` sample reads
-/// from this buffer; a video container interleaves audio and video samples, so
-/// a small ring forced a network seek for most packets. 2 MiB covers the
-/// interleaving distance at normal video bitrates.
-const STREAM_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// Fixed `MediaSourceStream` ring size (symphonia's own read cache; the
+/// sliding window below does the heavy lifting for container seeks).
+const STREAM_BUFFER_BYTES: usize = 512 * 1024;
 
 /// Forward seeks shorter than this are served by draining the open stream
 /// instead of issuing a new `Range` request (one TCP/TLS handshake each).
 const SEEK_DRAIN_BYTES: u64 = 1024 * 1024;
+
+/// Sliding window kept behind the HTTP read head. `isomp4` addresses every
+/// sample by absolute file offset; a video container interleaves audio and
+/// video samples, so the demuxer jumps forward over video data and back to
+/// audio constantly. Serving those jumps from memory (and draining forward
+/// over bytes that would be read anyway) avoids a TCP/TLS+Range reconnect per
+/// packet, which was measured at ~8/s and halved decode throughput.
+const CACHE_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+const CACHE_READ_CHUNK: usize = 256 * 1024;
 
 /// Transport counters for the mid-playback health log (underrun diagnosis).
 static HTTP_READS: AtomicU64 = AtomicU64::new(0);
 static HTTP_READ_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static HTTP_RECONNECTS: AtomicU64 = AtomicU64::new(0);
 
-/// Hard memory budget for the streaming path.
+/// Hard memory budget for the streaming path (demuxer buffer + sliding
+/// window + one decode block).
 const MAX_STREAM_MEMORY_BYTES: usize = 8 * 1024 * 1024;
-const _: () = assert!(STREAM_BUFFER_BYTES + 1024 * 1024 <= MAX_STREAM_MEMORY_BYTES);
+const _: () = assert!(
+    STREAM_BUFFER_BYTES + CACHE_WINDOW_BYTES + CACHE_READ_CHUNK + 1024 * 1024
+        <= MAX_STREAM_MEMORY_BYTES
+);
 
 /// Consecutive packet decode failures tolerated before aborting the track.
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
@@ -2797,7 +2808,7 @@ fn open_http(
     }
     let content_length = content_length.or_else(|| source.byte_len());
     Ok(OpenedMedia {
-        source: Box::new(source),
+        source: Box::new(CachedSource::new(source)),
         bytes,
         content_type,
         start_ms: at.map(|target| target.time_ms).unwrap_or(0),
@@ -3323,6 +3334,114 @@ impl MediaSource for HttpSource {
 
     fn byte_len(&self) -> Option<u64> {
         self.content_length
+    }
+}
+
+/// Sliding read window in front of [`HttpSource`].
+///
+/// Container demuxers fetch samples by absolute offset, out of file order.
+/// The window keeps the last [`CACHE_WINDOW_BYTES`] downloaded bytes so nearby
+/// backward samples cost a memory copy, and a forward jump is served by
+/// draining the open response (the skipped video bytes would be read as
+/// packets anyway). Only backward jumps outside the window reopen the
+/// connection.
+struct CachedSource {
+    inner: HttpSource,
+    read_pos: u64,
+    window_start: u64,
+    window: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl CachedSource {
+    fn new(inner: HttpSource) -> Self {
+        let position = inner.position;
+        Self {
+            inner,
+            read_pos: position,
+            window_start: position,
+            window: Vec::new(),
+            scratch: vec![0; CACHE_READ_CHUNK],
+        }
+    }
+
+    fn window_end(&self) -> u64 {
+        self.window_start + self.window.len() as u64
+    }
+
+    /// Reopen the connection at `pos` and start a fresh window there.
+    fn restart_at(&mut self, pos: u64) -> io::Result<()> {
+        self.inner.seek(SeekFrom::Start(pos))?;
+        self.window.clear();
+        self.window_start = pos;
+        Ok(())
+    }
+
+    /// Append one chunk from the open connection; drop the oldest bytes so the
+    /// window never exceeds its budget.
+    fn fill(&mut self) -> io::Result<usize> {
+        let read = self.inner.read(&mut self.scratch)?;
+        if read > 0 {
+            self.window.extend_from_slice(&self.scratch[..read]);
+            let excess = self.window.len().saturating_sub(CACHE_WINDOW_BYTES);
+            if excess > 0 {
+                self.window.drain(..excess);
+                self.window_start += excess as u64;
+            }
+        }
+        Ok(read)
+    }
+}
+
+impl Read for CachedSource {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.read_pos < self.window_start {
+            self.restart_at(self.read_pos)?;
+        }
+        // A forward jump beyond the window is drained, not reconnected: those
+        // bytes are the video samples the demuxer would read next anyway.
+        while self.read_pos > self.window_end() {
+            if self.fill()? == 0 {
+                return Ok(0);
+            }
+        }
+        if self.read_pos == self.window_end() && self.fill()? == 0 {
+            return Ok(0);
+        }
+        let offset = (self.read_pos - self.window_start) as usize;
+        let count = (self.window.len() - offset).min(buffer.len());
+        buffer[..count].copy_from_slice(&self.window[offset..offset + count]);
+        self.read_pos += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for CachedSource {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let target = self.inner.resolve_seek(from, self.read_pos)?;
+        if let Some(length) = self.inner.content_length
+            && target > length
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DLNA seek 位置超出媒体长度",
+            ));
+        }
+        self.read_pos = target;
+        Ok(target)
+    }
+}
+
+impl MediaSource for CachedSource {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
     }
 }
 
