@@ -151,13 +151,18 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
 /// How often progress is published during playback (UI-friendly).
 const STATE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How far decoded media may run ahead of real time. The engine ring holds
-/// 500 ms and drops the oldest samples on overflow, so an unpaced decoder
-/// "plays" a whole file in a couple of seconds and the caller then flushes the
-/// queue — the reported "duration shown, no sound, no progress" bug. Keep the
-/// lead larger than the ring target (120 ms) to absorb decode jitter and well
-/// below the capacity to never overflow.
-const PCM_LEAD: Duration = Duration::from_millis(300);
+/// How often the decode loop samples the output stage for new underruns.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How far decoded media may run ahead of real time.
+///
+/// The engine never blocks its producer: an unpaced decoder "plays" a whole
+/// file in a couple of seconds and the tail is all that is heard. Pacing the
+/// writes also buffers enough audio to ride out source jitter — video
+/// containers cast by Bilibili arrive from a throttled CDN in bursts, and a
+/// 300 ms lead starved the output whenever a read stalled. Keep the lead well
+/// below the engine ring capacity (3 s) so pacing never overflows it.
+const PCM_LEAD: Duration = Duration::from_millis(1_500);
 
 /// Frames per engine write while paced. One large decoded packet must not
 /// dump more than the ring can hold in a single push.
@@ -233,6 +238,12 @@ pub type DlnaEventSink = Arc<dyn Fn(DlnaEvent) + Send + Sync>;
 /// `Transitioning` and `GetPositionInfo` keeps reporting `RelTime = 0`.
 pub type DecoderStateSink = Arc<dyn Fn(u64, &str, Option<u64>, bool) + Send + Sync>;
 
+/// Called as `(epoch, duration_ms)` once the decoder learns the real duration
+/// from the container. Senders like Bilibili omit `res@duration` from their
+/// DIDL, so the core would report a total duration of 0 and the sender's
+/// progress bar has nothing to scale.
+pub type DurationSink = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 struct CurrentPlayback {
     epoch: u64,
     token: Arc<AtomicBool>,
@@ -267,6 +278,8 @@ pub struct DlnaPlayer {
     /// Optional `dlna_audio_ready`/`dlna_audio_finished` reporter (set by the
     /// protocol host once the core handle exists).
     decoder_state: Mutex<Option<DecoderStateSink>>,
+    /// Optional probed-duration reporter (see [`DurationSink`]).
+    duration_sink: Mutex<Option<DurationSink>>,
 }
 
 impl DlnaPlayer {
@@ -280,12 +293,20 @@ impl DlnaPlayer {
             auto_advance: AtomicBool::new(false),
             artwork_dir: Mutex::new(None),
             decoder_state: Mutex::new(None),
+            duration_sink: Mutex::new(None),
         })
     }
 
     /// Install the decoder-ready/finished reporter (see [`DecoderStateSink`]).
     pub fn set_decoder_state_sink(&self, sink: DecoderStateSink) {
         if let Ok(mut guard) = self.decoder_state.lock() {
+            *guard = Some(sink);
+        }
+    }
+
+    /// Install the probed-duration reporter (see [`DurationSink`]).
+    pub fn set_duration_sink(&self, sink: DurationSink) {
+        if let Ok(mut guard) = self.duration_sink.lock() {
             *guard = Some(sink);
         }
     }
@@ -518,6 +539,11 @@ impl DlnaPlayer {
             .lock()
             .ok()
             .and_then(|guard| guard.clone());
+        let duration_sink = self
+            .duration_sink
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let spawn = std::thread::Builder::new()
             .name("fusionplay-dlna".to_owned())
             .spawn(move || {
@@ -535,6 +561,7 @@ impl DlnaPlayer {
                     timeout,
                     artwork_dir.as_deref(),
                     decoder_state.as_ref(),
+                    duration_sink.as_ref(),
                 );
                 worker_playing.store(false, Ordering::Release);
                 // A superseded epoch must not report "finished": the core has
@@ -588,6 +615,7 @@ fn run_track(
     timeout: Duration,
     artwork_dir: Option<&Path>,
     decoder_state: Option<&DecoderStateSink>,
+    duration_sink: Option<&DurationSink>,
 ) -> Result<PlaySummary> {
     let abort = Abort {
         stop: Arc::clone(stop),
@@ -620,7 +648,7 @@ fn run_track(
         let outcome = match opened {
             Ok(opened) => decode_and_play(
                 engine, emit, &abort, playing, paused, epoch, track, gain_bits, opened, request,
-                seek_slot, artwork_dir, decoder_state,
+                seek_slot, artwork_dir, decoder_state, duration_sink,
             ),
             Err(error) => Err(error),
         };
@@ -868,6 +896,7 @@ fn decode_and_play(
     seek_slot: &Arc<Mutex<Option<u64>>>,
     artwork_dir: Option<&Path>,
     decoder_state: Option<&DecoderStateSink>,
+    duration_sink: Option<&DurationSink>,
 ) -> Result<DecodeOutcome> {
     let OpenedMedia {
         source,
@@ -975,6 +1004,15 @@ fn decode_and_play(
         "DLNA 流已打开"
     );
 
+    // Bilibili and other video senders often omit the DIDL duration; without
+    // it the core reports TrackDuration = 0 and the sender cannot draw its
+    // progress bar. The container header knows the real duration.
+    if let Some(duration) = track.duration_ms.or(probed_duration_ms).filter(|value| *value > 0)
+        && let Some(sink) = duration_sink
+    {
+        sink(epoch, duration);
+    }
+
     let mut summary = PlaySummary {
         source_rate: params.sample_rate.unwrap_or(0),
         duration_ms: track.duration_ms.unwrap_or_else(|| {
@@ -991,6 +1029,8 @@ fn decode_and_play(
     let mut pcm: Vec<f32> = Vec::new();
     let mut consecutive_errors = 0u32;
     let mut last_state_update = Instant::now();
+    let mut last_health = Instant::now();
+    let mut observed_underruns = engine.status().underruns;
     let mut announced_playing = false;
     let mut pacer = PcmPacer::new();
     let started = Instant::now();
@@ -1179,6 +1219,22 @@ fn decode_and_play(
         if last_state_update.elapsed() >= STATE_UPDATE_INTERVAL {
             last_state_update = Instant::now();
             emit_progress(emit, epoch, track, &summary, position_base_ms);
+        }
+        if last_health.elapsed() >= HEALTH_INTERVAL {
+            last_health = Instant::now();
+            let underruns = engine.status().underruns;
+            if underruns > observed_underruns {
+                tracing::warn!(
+                    target: "dlna",
+                    underruns,
+                    new_underruns = underruns - observed_underruns,
+                    output_frames = summary.output_frames,
+                    queued_ms = engine.output_latency_millis() as u64,
+                    bytes_read = bytes.load(Ordering::Relaxed),
+                    "DLNA 输出欠载（音频缓冲被耗尽）"
+                );
+                observed_underruns = underruns;
+            }
         }
     }
 

@@ -192,6 +192,27 @@ impl ProtocolHosts {
                 }
             },
         ));
+        // Report the container's real duration to the control plane. Video
+        // casts (Bilibili) omit DIDL duration values, and TrackDuration = 0
+        // leaves the sender's progress bar without a scale.
+        let weak = hosts.weak();
+        hosts.dlna.set_duration_sink(Arc::new(move |epoch: u64, duration_ms: u64| {
+            if let Some(hosts) = weak.upgrade() {
+                let payload = json!({
+                    "command": "video_state",
+                    "source": "dlna",
+                    "epoch": epoch,
+                    "duration_ms": duration_ms,
+                });
+                if let Err(error) = hosts.send_core_command(payload) {
+                    tracing::debug!(
+                        target: "dlna",
+                        error = %format!("{error:#}"),
+                        "DLNA 时长上报失败"
+                    );
+                }
+            }
+        }));
         hosts.install_suspend_hooks();
         hosts.apply(settings, receiver_name)?;
         Ok(hosts)
