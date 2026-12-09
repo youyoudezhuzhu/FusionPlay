@@ -2599,9 +2599,9 @@ fn establish_http(
     }
 }
 
-/// Open an HTTP(S) media stream. The initial request always carries
-/// `Range: bytes=0-`: a `206` response proves that byte-range seeking works,
-/// a `200` response means the stream can only be played sequentially.
+/// Open an HTTP(S) media stream. The initial request is a plain GET; the
+/// server advertises seekability with `Accept-Ranges: bytes`, and later seeks
+/// outside the sliding window reopen with `Range: bytes=N-`.
 fn open_http(
     uri: &str,
     timeout: Duration,

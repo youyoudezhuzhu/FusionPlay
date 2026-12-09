@@ -125,6 +125,41 @@ impl Harness {
         }
     }
 
+    /// Wait until progress reaches `position_ms`; returns every event consumed
+    /// (including the one that satisfied the condition).
+    fn wait_progress(&self, position_ms: u64, timeout: Duration) -> Vec<DlnaEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for progress >= {position_ms}; events: {seen:?}");
+            }
+            match self.events.recv_timeout(remaining) {
+                Ok(event) => {
+                    let reached = matches!(
+                        event,
+                        DlnaEvent::Progress {
+                            position_ms: position,
+                            ..
+                        } if position >= position_ms
+                    );
+                    let stopped = matches!(event, DlnaEvent::Stopped { .. });
+                    seen.push(event);
+                    if reached {
+                        return seen;
+                    }
+                    if stopped {
+                        panic!("playback ended before progress >= {position_ms}; events: {seen:?}");
+                    }
+                }
+                Err(error) => {
+                    panic!("timed out waiting for progress >= {position_ms} ({error})")
+                }
+            }
+        }
+    }
+
     fn expect_no_error(&self, events: &[DlnaEvent]) {
         if let Some(DlnaEvent::Error { message }) = events
             .iter()
@@ -986,10 +1021,12 @@ fn null_audio_engine_status_is_sane_without_hardware() {
     assert_eq!(status.underruns, 0);
 }
 
-/// P1-2: an M4A whose `moov` atom sits at the end only demuxes when the HTTP
-/// source supports byte-range seeking (206 + `Accept-Ranges`).
+/// An M4A whose `moov` atom sits at the end can only be demuxed after a jump
+/// to the end of the file. For a small file the sliding window serves that
+/// jump from the open response, so playback completes without a Range
+/// reconnect; this covers the demuxer-seek path over HTTP.
 #[test]
-fn http_range_enables_m4a_streaming_from_network() {
+fn http_m4a_with_moov_at_end_streams_from_network() {
     let body = std::fs::read(format!("{}/tests/data/sine_alac.m4a", env!("CARGO_MANIFEST_DIR")))
         .expect("fixture");
     let server = serve_http_bytes_win(body, "audio/mp4", true, None);
@@ -1003,28 +1040,35 @@ fn http_range_enables_m4a_streaming_from_network() {
         "unexpected frame count for 1 s ALAC over HTTP Range: {frames}"
     );
     assert!(
-        server
-            .ranges()
-            .iter()
-            .filter_map(|range| parse_range_header_win(range))
-            .any(|start| start > 0),
-        "expected a byte-range seek into the file (moov at end), got {:?}",
+        server.ranges().is_empty(),
+        "a small moov-at-end file should be served from the sliding window \
+         without a Range reconnect, got {:?}",
         server.ranges()
     );
 }
 
-/// P1-2: seeking while playing a Range-capable HTTP stream must use a byte
-/// range (in-place format seek or reopen) and keep playing to the end.
+/// Seeking while playing: a short forward jump stays on the open response
+/// (the window drains over bytes the demuxer would skip anyway), while a long
+/// jump into a later part of the file reopens with `Range: bytes=N-` and keeps
+/// playback going to the end.
 #[test]
-fn seek_while_playing_uses_range_and_keeps_playback() {
-    let body = wav_bytes(48_000, 2, 192_000, 440.0); // 4 s @ 48 kHz
+fn seek_while_playing_drains_short_jumps_and_ranges_long_ones() {
+    let body = wav_bytes(48_000, 2, 480_000, 440.0); // 10 s @ 48 kHz
     let server = serve_http_bytes_win(body, "audio/wav", true, Some(Duration::from_millis(10)));
     let harness = Harness::new();
     harness.play(server.url("/music/seek.wav")).unwrap();
-    harness.wait_playing(Duration::from_secs(10));
+    let mut events = harness.wait_playing(Duration::from_secs(10));
     thread::sleep(Duration::from_millis(120));
-    harness.player.seek(2_000).expect("seek while playing");
-    let events = harness.wait_stopped(Duration::from_secs(20));
+    harness.player.seek(2_000).expect("short seek while playing");
+    events.extend(harness.wait_progress(1_800, Duration::from_secs(5)));
+    assert!(
+        server.ranges().is_empty(),
+        "a short forward seek should drain the open response, got {:?}",
+        server.ranges()
+    );
+
+    harness.player.seek(9_000).expect("long seek while playing");
+    events.extend(harness.wait_stopped(Duration::from_secs(20)));
     harness.expect_no_error(&events);
     let last_position = events
         .iter()
@@ -1035,8 +1079,8 @@ fn seek_while_playing_uses_range_and_keeps_playback() {
         .next_back()
         .unwrap_or(0);
     assert!(
-        last_position >= 3_000,
-        "final progress should be near the end after seeking to 2 s: {last_position}"
+        last_position >= 9_000,
+        "final progress should be near the end after seeking to 9 s: {last_position}"
     );
     assert!(
         server
@@ -1044,7 +1088,7 @@ fn seek_while_playing_uses_range_and_keeps_playback() {
             .iter()
             .filter_map(|range| parse_range_header_win(range))
             .any(|start| start > 0),
-        "seek must use a byte range, got {:?}",
+        "a long seek must reopen with a byte range, got {:?}",
         server.ranges()
     );
 }

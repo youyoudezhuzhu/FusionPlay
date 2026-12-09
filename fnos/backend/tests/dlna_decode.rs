@@ -1254,11 +1254,12 @@ fn http_403_retries_once_with_the_legacy_user_agent() {
     );
 }
 
-/// P1-2: an M4A whose `moov` atom sits at the end can only be demuxed if the
-/// HTTP source supports byte-range seeking. This exercises the full path
-/// (initial `Range: bytes=0-` probe -> 206 -> Symphonia seek -> playback).
+/// An M4A whose `moov` atom sits at the end can only be demuxed after a jump
+/// to the end of the file. For a small file the sliding window serves that
+/// jump from the open response, so playback completes without a Range
+/// reconnect; this covers the demuxer-seek path over HTTP.
 #[test]
-fn http_range_enables_m4a_streaming_from_network() {
+fn http_m4a_with_moov_at_end_streams_from_network() {
     let harness = harness();
     let body = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/sine_alac.m4a"),
@@ -1280,21 +1281,20 @@ fn http_range_enables_m4a_streaming_from_network() {
     );
     let ranges = server.ranges();
     assert!(
-        ranges
-            .iter()
-            .filter_map(|range| parse_range_header(range))
-            .any(|start| start > 0),
-        "expected a byte-range seek into the file (moov at end), got {ranges:?}"
+        ranges.is_empty(),
+        "a small moov-at-end file should be served from the sliding window \
+         without a Range reconnect, got {ranges:?}"
     );
 }
 
-/// P1-2: seeking while playing a Range-capable HTTP stream keeps the stream
-/// open (format seek) or reopens it with `Range: bytes=N-`; both must produce
-/// a `Range` start > 0 and keep playback going to the end.
+/// Seeking while playing: a short forward jump stays on the open response
+/// (the window drains over bytes the demuxer would skip anyway), while a long
+/// jump into a later part of the file reopens with `Range: bytes=N-` and keeps
+/// playback going to the end.
 #[test]
-fn seek_while_playing_uses_range_and_keeps_playback() {
+fn seek_while_playing_drains_short_jumps_and_ranges_long_ones() {
     let harness = harness();
-    let wav = wav_bytes(48_000, 2, 4.0);
+    let wav = wav_bytes(48_000, 2, 10.0);
     let server = serve_http_bytes(wav, "audio/wav", true, Some(Duration::from_millis(10)));
     let receiver = play_in_background(Arc::clone(&harness.player), server.url("/music/seek.wav"));
     assert!(
@@ -1308,9 +1308,26 @@ fn seek_while_playing_uses_range_and_keeps_playback() {
     harness
         .player
         .seek(2_000)
-        .expect("seek while playing must be accepted");
+        .expect("short seek while playing must be accepted");
+    assert!(
+        wait_for(
+            || harness.state.snapshot().media.position_ms.unwrap_or(0) >= 1_800,
+            Duration::from_secs(5)
+        ),
+        "short seek did not take effect"
+    );
+    let ranges = server.ranges();
+    assert!(
+        ranges.is_empty(),
+        "a short forward seek should drain the open response, got {ranges:?}"
+    );
+
+    harness
+        .player
+        .seek(9_000)
+        .expect("long seek while playing must be accepted");
     receiver
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(Duration::from_secs(20))
         .expect("playback must finish")
         .expect("playback after seek");
 
@@ -1322,8 +1339,8 @@ fn seek_while_playing_uses_range_and_keeps_playback() {
     );
     let position = state.media.position_ms.unwrap_or(0);
     assert!(
-        position >= 3_000,
-        "final position should be near the end after seeking to 2 s: {position}"
+        position >= 9_000,
+        "final position should be near the end after seeking to 9 s: {position}"
     );
     let ranges = server.ranges();
     assert!(
@@ -1331,7 +1348,7 @@ fn seek_while_playing_uses_range_and_keeps_playback() {
             .iter()
             .filter_map(|range| parse_range_header(range))
             .any(|start| start > 0),
-        "seek must use a byte range, got {ranges:?}"
+        "a long seek must reopen with a byte range, got {ranges:?}"
     );
 }
 
