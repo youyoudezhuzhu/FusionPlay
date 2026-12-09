@@ -58,7 +58,9 @@
   .meta { color: var(--muted); font-size: 13px; }
   a.btn {
     display: block; text-align: center; text-decoration: none; font-weight: 700;
-    background: linear-gradient(135deg, var(--accent), #3d6fe0);
+    /* White label on the gradient must stay >= 4.5:1; the lighter #4f8cff
+       accent only reached ~3.2:1, so the button uses a deeper ramp. */
+    background: linear-gradient(135deg, #2f6fe0, #2a56c8);
     color: #fff; padding: 15px 18px; border-radius: 12px; margin: 18px 0 10px;
     transition: filter .15s ease;
   }
@@ -86,7 +88,7 @@
     color: var(--muted); font-size: 13px; margin: 0 0 18px;
   }
   .error { color: #ffb4b4; }
-  footer { color: #6f7d9d; font-size: 12px; text-align: center; margin-top: 34px; }
+  footer { color: #8494b8; font-size: 12px; text-align: center; margin-top: 34px; }
 </style>
 </head>
 <body>
