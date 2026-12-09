@@ -2,14 +2,14 @@
   "schema_version": 1,
   "channel": "stable",
   "published": true,
-  "version_name": "1.7.16",
-  "version_code": 10716,
-  "sha256": "3b0795dbb9ef8eedc77ecfeedab1bbe6e3db1eda649bc20cf9b7a523b28a01a8",
+  "version_name": "1.7.17",
+  "version_code": 10717,
+  "sha256": "ba24f8fb88bbfc2980286f7017ae47c356f1e1f3f61b6a1b89e82c4cfa6e41be",
   "signer_sha256": "4836fb96c2ef76fd81ac385455f1b0154af77fadae1b45bbb752b192499dc12f",
-  "apk_url": "https://youyoudezhuzhu.github.io/FusionPlay/update/android/dl/latest.apk?v=10716",
-  "apk_url_alt": "https://github.com/youyoudezhuzhu/FusionPlay/releases/download/v1.7.16/FusionPlay-Android-1.7.16.apk",
-  "apk_size": 12491202,
-  "source_commit": "7562709521d0f4b6214de976ae3d88ce9b35f1a2",
-  "notes": "## FusionPlay 1.7.16\n\n- 播放页交互：桌面端补上悬停与按压反馈；上一首、播放、下一首、歌词、更多和静音都有语义标签，鼠标悬停显示提示；进度与音量对读屏播报当前值。\n- 无障碍：紧凑布局的传输键与顶栏圆钮命中区扩到 44dp；遥控/键盘可从音量滑杆进入静音，并用确认键切换。\n- 歌词与信息层级：当前行歌词补上柔光描边并随窗口变宽放大；进度时间和音量数字加大；设置分区标题降到行标题之下。\n- 进度条静止时隐藏拖动把手，鼠标悬停、聚焦或触摸时显示，指针同步变为可点击状态。\n- Android 冷启动改为深色背景，不再先闪一帧白色。\n- 安卓、Windows x64、飞牛 x64 和飞牛 ARM64 使用同一发布标签。",
-  "published_at": "2026-11-30T23:49:23Z"
+  "apk_url": "https://youyoudezhuzhu.github.io/FusionPlay/update/android/dl/latest.apk?v=10717",
+  "apk_url_alt": "https://github.com/youyoudezhuzhu/FusionPlay/releases/download/v1.7.17/FusionPlay-Android-1.7.17.apk",
+  "apk_size": 20897462,
+  "source_commit": "e460712d572e9b9d30297ef7adc2ba2cf45b7bb7",
+  "notes": "## FusionPlay 1.7.17\n\n- Android 只提供一个通用安装包，同时包含 32 位与 64 位 ARM 引擎；覆盖安装沿用原签名。\n- DLNA 视频投送：播放改为滑动窗口读取，减少投送卡顿；拖动进度只重新连接一次，暂停/继续更可靠，投送端可读到时长与进度。\n- 飞牛端改为单实例：只绑定一只输出音箱，在音箱页选择并调节这只音箱的曲线；移除新建/切换实例、输出方案与每实例后台进程。\n- 升级保留已有校准：旧版启用多只输出时，只保留第一个启用的音箱，其余设备的增益、延迟和曲线仍保存，切换音箱后可继续使用。\n- 安卓、Windows x64、飞牛 x64 和飞牛 ARM64 使用同一发布标签。\n\n## FusionPlay 1.7.16\n\n- 播放页交互：桌面端补上悬停与按压反馈；上一首、播放、下一首、歌词、更多和静音都有语义标签，鼠标悬停显示提示；进度与音量对读屏播报当前值。\n- 无障碍：紧凑布局的传输键与顶栏圆钮命中区扩到 44dp；遥控/键盘可从音量滑杆进入静音，并用确认键切换。\n- 歌词与信息层级：当前行歌词补上柔光描边并随窗口变宽放大；进度时间和音量数字加大；设置分区标题降到行标题之下。\n- 进度条静止时隐藏拖动把手，鼠标悬停、聚焦或触摸时显示，指针同步变为可点击状态。\n- Android 冷启动改为深色背景，不再先闪一帧白色。\n- 安卓、Windows x64、飞牛 x64 和飞牛 ARM64 使用同一发布标签。",
+  "published_at": "2026-12-09T15:31:24Z"
 }
