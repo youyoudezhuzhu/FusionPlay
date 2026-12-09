@@ -327,9 +327,13 @@ impl DlnaPlayer {
                     |(bytes, extension)| -> Result<PathBuf> {
                         std::fs::create_dir_all(&directory)
                             .with_context(|| format!("无法创建封面缓存目录 {}", directory.display()))?;
-                        let path = directory.join(format!("dlna-cover.{extension}"));
+                        // The file name carries the epoch: the UI keys decoded
+                        // images by path, so reusing one name kept showing the
+                        // previous track's cover after a track switch.
+                        let path = directory.join(format!("dlna-cover-{epoch}-sender.{extension}"));
                         std::fs::write(&path, &bytes)
                             .with_context(|| format!("无法写入封面缓存 {}", path.display()))?;
+                        prune_artwork(&directory, epoch);
                         Ok(path)
                     },
                 );
@@ -773,6 +777,25 @@ fn download_artwork(url: &str, timeout: Duration, abort: &Abort) -> Result<(Vec<
     Ok((bytes, extension))
 }
 
+/// Delete cached covers from earlier epochs (`dlna-cover-<epoch>-*.{ext}`).
+/// Only strictly older epochs are removed, so a superseded worker finishing
+/// late can never delete the cover of the track that replaced it.
+fn prune_artwork(directory: &Path, epoch: u64) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("dlna-cover-") else { continue };
+        let Some((file_epoch, _)) = rest.split_once('-') else { continue };
+        let Ok(file_epoch) = file_epoch.parse::<u64>() else { continue };
+        if file_epoch < epoch {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Copy the stream's embedded cover art (ID3v2 `APIC` / FLAC `PICTURE` / MP4
 /// `covr`) into the artwork cache and tell the UI. Senders that omit
 /// `albumArtURI` from their DIDL metadata otherwise show no artwork at all.
@@ -810,10 +833,13 @@ fn emit_embedded_artwork(
     if std::fs::create_dir_all(directory).is_err() {
         return;
     }
-    let path = directory.join(format!("dlna-cover.{extension}"));
+    // Per-epoch name, distinct from the sender-downloaded file: the UI image
+    // cache is keyed by path, and two writers must not clobber one file.
+    let path = directory.join(format!("dlna-cover-{epoch}-embedded.{extension}"));
     if std::fs::write(&path, &visual.data).is_err() {
         return;
     }
+    prune_artwork(directory, epoch);
     tracing::info!(
         target: "dlna",
         media_type = visual.media_type.as_deref().unwrap_or(""),
