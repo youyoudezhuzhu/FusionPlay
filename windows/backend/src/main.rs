@@ -25,6 +25,7 @@ struct CliArgs {
     force_disable_miplay: bool,
     airplay_latency_ms: Option<u32>,
     log_level: String,
+    list_devices: bool,
     show_version: bool,
     show_help: bool,
 }
@@ -33,7 +34,12 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = CliArgs {
         data_dir: None,
         null_audio: false,
-        output_device: None,
+        // Allow an environment override so a desktop host launched by the UI
+        // (which passes no arguments) can target a specific speaker.
+        output_device: std::env::var("FUSIONPLAY_OUTPUT_DEVICE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
         force_disable_airplay: false,
         force_disable_dlna: false,
         force_disable_miplay: false,
@@ -41,6 +47,7 @@ fn parse_args() -> Result<CliArgs, String> {
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok()),
         log_level: "info".to_owned(),
+        list_devices: false,
         show_version: false,
         show_help: false,
     };
@@ -71,6 +78,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--log-level" => {
                 args.log_level = iterator.next().ok_or("--log-level 缺少值")?;
             }
+            "--list-devices" => args.list_devices = true,
             "--version" | "-V" => args.show_version = true,
             "--help" | "-h" => args.show_help = true,
             other => return Err(format!("未知参数：{other}")),
@@ -86,12 +94,14 @@ fn print_help() {
          用法：FusionPlayCore.exe [选项]\n\n\
            --data-dir <dir>          状态目录（默认 %LOCALAPPDATA%\\FusionPlay）\n\
            --null-audio              不使用真实音频设备（测试/无声卡）\n\
-           --output-device <name>    指定音频输出设备（默认系统默认设备）\n\
+           --output-device <name>    指定音频输出设备（默认系统默认设备，\n\
+                                     也可用环境变量 FUSIONPLAY_OUTPUT_DEVICE）\n\
            --no-airplay              本次启动禁用 AirPlay\n\
            --no-dlna                 本次启动禁用 DLNA\n\
            --no-miplay               本次启动禁用小米妙播\n\
            --airplay-latency-ms <ms>  AirPlay 2 广告延迟（默认 2000，低延迟可试 500–1000）\n\
            --log-level <level>       trace|debug|info|warn|error（默认 info）\n\
+           --list-devices            列出所有音频输出设备名称与 ID\n\
            --check-update            检查 Windows 稳定版更新\n\
            --save-update <tag> <dir> 下载并校验安装程序\n\
            --version                 打印版本号\n\
@@ -100,6 +110,28 @@ fn print_help() {
     );
 }
 
+
+/// Print every output endpoint as `<name>\t<id>`; used to pick a value for
+/// `--output-device` / `FUSIONPLAY_OUTPUT_DEVICE` when the Windows default is
+/// a virtual cable rather than the speakers.
+fn print_output_devices() {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    match host.output_devices() {
+        Ok(devices) => {
+            for device in devices {
+                let name = device
+                    .description()
+                    .map(|description| description.name().to_string())
+                    .unwrap_or_default();
+                let id = device.id().map(|id| id.to_string()).unwrap_or_default();
+                println!("{name}\t{id}");
+            }
+        }
+        Err(error) => eprintln!("无法枚举音频输出设备：{error}"),
+    }
+}
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -127,6 +159,10 @@ fn main() {
     }
     if args.show_version {
         println!("FusionPlayCore {VERSION}");
+        return;
+    }
+    if args.list_devices {
+        print_output_devices();
         return;
     }
 

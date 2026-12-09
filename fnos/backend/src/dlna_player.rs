@@ -26,7 +26,7 @@
 //! | HTTP `Range: bytes=`            | supported (`206` -> byte seek, `200` -> sequential fallback) |
 //! | `file://` local file            | supported, seekable |
 //! | HLS (`m3u8`/`m3u`, `*mpegurl`)  | **not supported** (explicit error) |
-//! | video tracks / `upnp:class` video | **not supported** (explicit error) |
+//! | video containers (`video/mp4`, `videoItem`, Bilibili links) | **audio-only**: the audio track is decoded |
 //! | `video/flv` audio (NetEase Cloud Music) | supported (FLV AAC **and** MP3 demuxed) |
 //! | 401/403 from a CDN | retried once with the legacy `FusionPlay-<platform>/<ver>` UA |
 //! | mp3 / flac / wav / aac / ogg / alac / aiff / mp4 audio | supported containers |
@@ -39,7 +39,7 @@
 //!
 //! # Error handling contract
 //!
-//! * Empty/illegal URIs, HLS and video are rejected **before** any network or
+//! * Empty/illegal URIs and HLS are rejected **before** any network or
 //!   arbiter activity, and the reason is written to
 //!   [`SharedState::record_error`] so `/api/status` exposes it. `http://` and
 //!   `https://` media are both accepted (TLS certificates are always checked).
@@ -104,6 +104,9 @@ const TARGET_CHANNELS: usize = 2;
 const PCM_LEAD: Duration = Duration::from_millis(60);
 const PCM_BATCH_FRAMES: usize = TARGET_RATE as usize / 50;
 const CONTROL_POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound for a sender cover image downloaded by the host.
+const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default connect/read timeout for DLNA HTTP transfers. LAN media servers are
 /// expected to answer quickly; a stalled server must fail instead of hanging.
@@ -226,6 +229,9 @@ pub struct DlnaPlayer {
     /// sender-driven (Stop/SetAVTransportURI/Play), and the host has no next
     /// URI, so this defaults to off and only changes the end-of-stream log.
     auto_advance: AtomicBool,
+    /// `(epoch, artwork URL)` already being fetched, so repeated metadata
+    /// refreshes for one track do not spawn duplicate downloads.
+    artwork_request: Mutex<Option<(u64, String)>>,
 }
 
 impl DlnaPlayer {
@@ -245,6 +251,7 @@ impl DlnaPlayer {
             timeout_ms: AtomicU64::new(DEFAULT_TIMEOUT.as_millis() as u64),
             stats: Mutex::new(None),
             auto_advance: AtomicBool::new(false),
+            artwork_request: Mutex::new(None),
         })
     }
 
@@ -347,20 +354,23 @@ impl DlnaPlayer {
 
     /// Start playback for a bare DLNA media URI (no metadata). Blocking; call
     /// from a worker thread.
-    pub fn play_uri(&self, uri: &str) -> Result<()> {
+    pub fn play_uri(self: &Arc<Self>, uri: &str) -> Result<()> {
         self.play_track(&DlnaTrack { uri, ..DlnaTrack::default() })
     }
 
     /// Start playback for a DLNA media URI with AVTransport metadata. Blocking;
     /// call from a worker thread.
-    pub fn play_track(&self, track: &DlnaTrack<'_>) -> Result<()> {
+    pub fn play_track(self: &Arc<Self>, track: &DlnaTrack<'_>) -> Result<()> {
         let playback = self.begin_track(track)?;
         self.run_track(track, &playback)
     }
 
     // Reserve the lease on the event thread. A following Stop/Pause/Seek or
     // another Play now takes effect even if the decoder thread has not run.
-    pub(crate) fn begin_track(&self, track: &DlnaTrack<'_>) -> Result<Arc<CurrentPlayback>> {
+    pub(crate) fn begin_track(
+        self: &Arc<Self>,
+        track: &DlnaTrack<'_>,
+    ) -> Result<Arc<CurrentPlayback>> {
         let mut slot = self.current.lock().unwrap();
         if let Err(error) = validate_track(track) {
             if let Some(previous) = slot.take() {
@@ -396,6 +406,10 @@ impl DlnaPlayer {
         state.media.lyrics_text = track.lyrics_text.map(str::to_owned);
         state.media.duration_ms = track.duration_ms;
         state.media.position_ms = Some(track.start_position_ms);
+        drop(state);
+        if let Some(artwork) = track.artwork_url {
+            self.cache_artwork(Arc::clone(&playback), track.uri, artwork);
+        }
         Ok(playback)
     }
 
@@ -408,7 +422,7 @@ impl DlnaPlayer {
         }
     }
 
-    pub(crate) fn refresh_metadata(&self, track: &DlnaTrack<'_>) {
+    pub(crate) fn refresh_metadata(self: &Arc<Self>, track: &DlnaTrack<'_>) {
         let slot = self.current.lock().unwrap();
         let Some(active) = slot.as_ref() else { return };
         let mut runtime = self.state.state.write().unwrap();
@@ -418,9 +432,90 @@ impl DlnaPlayer {
         runtime.media.title = Some(display_title(track));
         runtime.media.artist = track.artist.map(str::to_owned);
         runtime.media.album = track.album.map(str::to_owned);
-        runtime.media.cover_url = track.artwork_url.map(str::to_owned);
+        // Keep a cover the host has already downloaded over the sender's URL:
+        // the remote one may be relative or UA-gated.
+        if !runtime
+            .media
+            .cover_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("artwork/"))
+        {
+            runtime.media.cover_url = track.artwork_url.map(str::to_owned);
+        }
         runtime.media.lyrics_text = track.lyrics_text.map(str::to_owned);
         runtime.media.duration_ms = track.duration_ms.or(runtime.media.duration_ms);
+        let active = Arc::clone(active);
+        drop(runtime);
+        drop(slot);
+        if let Some(artwork) = track.artwork_url {
+            self.cache_artwork(active, track.uri, artwork);
+        }
+    }
+
+    /// Fetch the sender's `albumArtURI` through the DLNA HTTP stack and expose
+    /// it as a local `artwork/cover-art-<hex>.<ext>` URL.
+    ///
+    /// Senders advertise a URL they expect *their own* client to load: often
+    /// relative to the media URI, XML-escaped (`&amp;`), or gated on a browser
+    /// UA. A plain `<img src>` from the web UI fails in those cases, so the
+    /// host pulls the image once and the UI reads it from our own origin.
+    fn cache_artwork(
+        self: &Arc<Self>,
+        playback: Arc<CurrentPlayback>,
+        media_url: &str,
+        artwork: &str,
+    ) {
+        let Some(url) = absolute_artwork_url(artwork, media_url) else { return };
+        let epoch = playback.core_epoch.unwrap_or(0);
+        {
+            let mut request = self.artwork_request.lock().unwrap();
+            if request.as_ref().is_some_and(|(known_epoch, known_url)| {
+                *known_epoch == epoch && known_url == &url
+            }) {
+                return;
+            }
+            *request = Some((epoch, url.clone()));
+        }
+        let weak = Arc::downgrade(self);
+        let timeout = self.timeout();
+        let stop = Arc::clone(&playback.abort.stop);
+        let lease = playback.abort.lease;
+        let spawned = std::thread::Builder::new()
+            .name("fusionplay-artwork".to_owned())
+            .spawn(move || {
+                let Some(player) = weak.upgrade() else { return };
+                let abort = AbortHandle { stop, arbiter: Arc::clone(&player.arbiter), lease };
+                let Ok((bytes, extension)) = download_artwork(&url, timeout, &abort) else {
+                    tracing::debug!(target: "dlna", "DLNA 封面下载失败（界面回退占位图）");
+                    return;
+                };
+                let directory = crate::protocols::state_dir().join("artwork");
+                if std::fs::create_dir_all(&directory).is_err() {
+                    return;
+                }
+                let name = format!("cover-art-{epoch:016x}.{extension}");
+                if std::fs::write(directory.join(&name), &bytes).is_err() {
+                    return;
+                }
+                // Only publish if this exact playback still owns the output.
+                {
+                    let current = player.current.lock().unwrap();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &playback))
+                    {
+                        return;
+                    }
+                }
+                let mut runtime = player.state.state.write().unwrap();
+                if runtime.current_source.as_deref() == Some("dlna") {
+                    runtime.media.cover_url = Some(format!("artwork/{name}"));
+                    tracing::info!(target: "dlna", path = %name, "DLNA 已缓存发送端封面");
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::debug!(target: "dlna", error = %error, "无法创建封面下载线程");
+        }
     }
 
     pub(crate) fn worker_failed(&self, active: &Arc<CurrentPlayback>, track: &DlnaTrack<'_>, error: &std::io::Error) {
@@ -730,7 +825,7 @@ impl DlnaPlayer {
             )
             .map_err(|error| {
                 anyhow!(
-                    "无法识别 DLNA 媒体格式（支持 mp3/flac/wav/aac/ogg/alac/aiff/mp4 音频与 FLV AAC/MP3 音频；不支持 HLS/视频）：{error}"
+                    "无法识别 DLNA 媒体格式（支持 mp3/flac/wav/aac/ogg/alac/aiff/mp4 音频与 FLV AAC/MP3 音频；视频容器只播放其中的音轨；不支持 HLS）：{error}"
                 )
             })?;
 
@@ -1617,29 +1712,9 @@ fn validate_track(track: &DlnaTrack<'_>) -> Result<()> {
         if content_type.contains("mpegurl") {
             bail!("DLNA HLS 播放列表暂不支持，请使用音频文件直链：{uri}");
         }
-        if content_type.starts_with("video/") && !is_flv_content_type(&content_type) {
-            bail!(
-                "DLNA 视频暂不支持（仅支持音频：mp3/flac/wav/aac/ogg/alac/aiff/mp4 音轨，以及网易云常用的 FLV 音频（AAC/MP3））：{uri}"
-            );
-        }
-    }
-    let flv_audio = path_lower.ends_with(".flv")
-        || track
-            .content_type
-            .is_some_and(is_flv_content_type);
-    if track.media_kind.eq_ignore_ascii_case("video") && !flv_audio {
-        bail!(
-            "DLNA 视频暂不支持（仅支持音频：mp3/flac/wav/aac/ogg/alac/aiff/mp4 音轨，以及网易云常用的 FLV 音频（AAC/MP3））：{uri}"
-        );
-    }
-    if track
-        .upnp_class
-        .is_some_and(|class| class.to_ascii_lowercase().contains("videoitem"))
-        && !flv_audio
-    {
-        bail!(
-            "DLNA 视频暂不支持（仅支持音频：mp3/flac/wav/aac/ogg/alac/aiff/mp4 音轨，以及网易云常用的 FLV 音频（AAC/MP3））：{uri}"
-        );
+        // Video containers (MP4/MKV/FLV…) are accepted: only their audio
+        // track is decoded. Senders use them for audio-only casts (NetEase
+        // serves `video/flv`; Bilibili video links carry AAC audio).
     }
     Ok(())
 }
@@ -1734,6 +1809,74 @@ struct OpenedMedia {
 struct SeekTarget {
     byte: u64,
     time_ms: u64,
+}
+
+/// Make a sender's `albumArtURI` absolute against the media URI. DIDL values
+/// may be XML-escaped, scheme-relative (`//cdn/…`), root-relative (`/art/…`)
+/// or relative to the media path.
+fn absolute_artwork_url(artwork: &str, media_url: &str) -> Option<String> {
+    let artwork = artwork
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&");
+    if artwork.is_empty() {
+        return None;
+    }
+    let lower = artwork.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+    {
+        return Some(artwork);
+    }
+    let (scheme, rest) = media_url.split_once("://")?;
+    if artwork.starts_with("//") {
+        return Some(format!("{scheme}:{artwork}"));
+    }
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let origin = format!("{scheme}://{}", &rest[..authority_end]);
+    if artwork.starts_with('/') {
+        return Some(format!("{origin}{artwork}"));
+    }
+    let path_end = media_url.rfind('/')?;
+    Some(format!("{}{artwork}", &media_url[..=path_end]))
+}
+
+/// Pull a cover image through [`open_source`] (same redirects/TLS/UA handling
+/// as media) and return its bytes plus an extension matching the media type.
+fn download_artwork(
+    url: &str,
+    timeout: Duration,
+    abort: &AbortHandle,
+) -> Result<(Vec<u8>, &'static str)> {
+    let opened = open_source(url, timeout, abort)?;
+    let extension = match opened
+        .content_type
+        .as_deref()
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("image/png") => "png",
+        _ => "jpg",
+    };
+    let mut source = opened.source;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| anyhow!("读取封面数据失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() + read > MAX_ARTWORK_BYTES {
+            bail!("封面文件超过 {MAX_ARTWORK_BYTES} 字节上限");
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if bytes.is_empty() {
+        bail!("封面响应为空");
+    }
+    Ok((bytes, extension))
 }
 
 fn open_source(uri: &str, timeout: Duration, abort: &AbortHandle) -> Result<OpenedMedia> {
@@ -2300,14 +2443,6 @@ fn user_agent_override(variable: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn is_flv_content_type(content_type: &str) -> bool {
-    let mime = content_type.split(';').next().unwrap_or("").trim();
-    matches!(
-        mime.to_ascii_lowercase().as_str(),
-        "video/flv" | "video/x-flv" | "application/x-flv"
-    )
 }
 
 /// Issue the media request, following redirects and the one-time 401/403 UA
@@ -3244,17 +3379,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hls_and_video_with_actionable_reasons() {
+    fn rejects_hls_but_accepts_video_containers_for_audio_only_playback() {
         let hls = validate("http://127.0.0.1:1/live.m3u8").unwrap_err().to_string();
         assert!(hls.contains("HLS"), "got: {hls}");
         let mut video_track = track("http://127.0.0.1:1/movie.mp4");
         video_track.content_type = Some("video/mp4");
-        let video = validate_track(&video_track).unwrap_err().to_string();
-        assert!(video.contains("视频"), "got: {video}");
+        validate_track(&video_track).expect("video/mp4 plays its audio track");
         let mut class_video = track("http://127.0.0.1:1/item");
         class_video.upnp_class = Some("object.item.videoItem");
-        let video = validate_track(&class_video).unwrap_err().to_string();
-        assert!(video.contains("视频"), "got: {video}");
+        class_video.media_kind = "video";
+        validate_track(&class_video).expect("videoItem plays its audio track");
     }
 
     #[test]

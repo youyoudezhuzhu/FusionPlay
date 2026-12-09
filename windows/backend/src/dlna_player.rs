@@ -26,7 +26,7 @@
 //! | HTTP `Range: bytes=`            | supported (`206` -> byte seek, `200` -> sequential fallback) |
 //! | `file://` local file            | supported, seekable |
 //! | HLS (`m3u8`/`m3u`, `*mpegurl`)  | **not supported** (explicit error) |
-//! | video tracks / `upnp:class` video | **not supported** (explicit error) |
+//! | video containers (`video/mp4`, FLV, …) | **audio track only** (video data is ignored) |
 //! | `video/flv` audio (NetEase Cloud Music) | supported (FLV AAC **and** MP3 demuxed) |
 //! | 401/403 from a CDN | retried once with the legacy `FusionPlay-<platform>/<ver>` UA |
 //! | mp3 / flac / wav / aac / ogg / alac / aiff / mp4 audio | supported containers |
@@ -70,6 +70,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,7 +89,7 @@ use symphonia::core::codecs::audio::{
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
@@ -150,6 +151,24 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
 /// How often progress is published during playback (UI-friendly).
 const STATE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How far decoded media may run ahead of real time. The engine ring holds
+/// 500 ms and drops the oldest samples on overflow, so an unpaced decoder
+/// "plays" a whole file in a couple of seconds and the caller then flushes the
+/// queue — the reported "duration shown, no sound, no progress" bug. Keep the
+/// lead larger than the ring target (120 ms) to absorb decode jitter and well
+/// below the capacity to never overflow.
+const PCM_LEAD: Duration = Duration::from_millis(300);
+
+/// Frames per engine write while paced. One large decoded packet must not
+/// dump more than the ring can hold in a single push.
+const PCM_BATCH_FRAMES: usize = TARGET_RATE as usize / 50;
+
+/// Sleep granularity of the pace wait, so stop/seek are noticed promptly.
+const CONTROL_POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound for embedded cover art copied out of an untrusted stream.
+const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -161,6 +180,10 @@ const STATE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct DlnaTrack {
     /// Core playback epoch; echoes back in every [`DlnaEvent`].
     pub epoch: u64,
+    /// Core decoder allocation for this render (`DlnaMedia.decoder_id`).
+    /// Reported back with `dlna_audio_ready`/`dlna_audio_finished` so the
+    /// sender's transport leaves `TRANSITIONING` once PCM is audible.
+    pub decoder_id: Option<u64>,
     pub url: String,
     pub media_kind: String,
     pub title: Option<String>,
@@ -186,6 +209,10 @@ pub enum DlnaEvent {
     },
     /// Playback started (`playing = true`) or ended (`false`).
     Playback { epoch: u64, playing: bool },
+    /// Cover art extracted from the media stream itself (ID3 APIC / FLAC
+    /// picture / MP4 `covr`), saved to a local file. Sent once per track when
+    /// the sender's DIDL metadata carried no usable `albumArtURI`.
+    Artwork { epoch: u64, path: String },
     /// Background failure (network/decode). Synchronous validation errors are
     /// returned by [`DlnaPlayer::play_track`] instead.
     Error { message: String },
@@ -199,13 +226,24 @@ pub enum DlnaEvent {
 /// Non-blocking event callback (`Arc<dyn Fn(DlnaEvent) + Send + Sync>`).
 pub type DlnaEventSink = Arc<dyn Fn(DlnaEvent) + Send + Sync>;
 
+/// Called as `(epoch, uri, decoder_id, ready)` when the decode worker starts
+/// feeding audible PCM (`ready = true`) and when it finishes (`false`). The
+/// protocol host forwards these to the core as `dlna_audio_ready` /
+/// `dlna_audio_finished`; without them the core transport never leaves
+/// `Transitioning` and `GetPositionInfo` keeps reporting `RelTime = 0`.
+pub type DecoderStateSink = Arc<dyn Fn(u64, &str, Option<u64>, bool) + Send + Sync>;
+
 struct CurrentPlayback {
+    epoch: u64,
     token: Arc<AtomicBool>,
     /// Pending seek request applied by the decode worker.
     seek: Arc<Mutex<Option<u64>>>,
     /// Set when a newer playback supersedes this one (new track): the worker
     /// must not emit terminal events for the abandoned epoch.
     abandoned: Arc<AtomicBool>,
+    /// Paused by the sender (AVTransport `Pause`). The worker keeps its
+    /// stream open but stops handing PCM to the engine.
+    paused: Arc<AtomicBool>,
     /// Cleared by the worker when it exits.
     playing: Arc<AtomicBool>,
 }
@@ -223,6 +261,12 @@ pub struct DlnaPlayer {
     /// sender-driven (Stop/SetAVTransportURI/Play) and the host has no next
     /// URI, so this defaults to off and only changes the end-of-stream log.
     auto_advance: AtomicBool,
+    /// Where embedded cover art is cached (`<data>/artwork`). `None` disables
+    /// extraction (unit tests).
+    artwork_dir: Mutex<Option<PathBuf>>,
+    /// Optional `dlna_audio_ready`/`dlna_audio_finished` reporter (set by the
+    /// protocol host once the core handle exists).
+    decoder_state: Mutex<Option<DecoderStateSink>>,
 }
 
 impl DlnaPlayer {
@@ -234,7 +278,83 @@ impl DlnaPlayer {
             volume_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             timeout_ms: AtomicU64::new(DEFAULT_TIMEOUT.as_millis() as u64),
             auto_advance: AtomicBool::new(false),
+            artwork_dir: Mutex::new(None),
+            decoder_state: Mutex::new(None),
         })
+    }
+
+    /// Install the decoder-ready/finished reporter (see [`DecoderStateSink`]).
+    pub fn set_decoder_state_sink(&self, sink: DecoderStateSink) {
+        if let Ok(mut guard) = self.decoder_state.lock() {
+            *guard = Some(sink);
+        }
+    }
+
+    /// Directory for embedded cover art cached by the decoder.
+    pub fn set_artwork_dir(&self, directory: PathBuf) {
+        if let Ok(mut guard) = self.artwork_dir.lock() {
+            *guard = Some(directory);
+        }
+    }
+
+    /// Download the sender's `albumArtURI` with our own HTTP stack (same
+    /// redirect/TLS/UA handling as media pulls) and publish the cached file
+    /// for `epoch`.
+    ///
+    /// Senders hand the UI a URL they expect *their* client to load; a plain
+    /// image request from the UI can fail on CDN UA checks or relative URIs,
+    /// so the host fetches it once and the UI reads a local file.
+    pub fn fetch_artwork(self: &Arc<Self>, epoch: u64, url: String) {
+        let Some(directory) = self
+            .artwork_dir
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        else {
+            return;
+        };
+        let engine = Arc::clone(&self.engine);
+        let emit = Arc::clone(&self.emit);
+        let timeout = Duration::from_millis(self.timeout_ms.load(Ordering::Acquire).max(1));
+        let spawned = std::thread::Builder::new()
+            .name("fusionplay-artwork".to_owned())
+            .spawn(move || {
+                let abort = Abort {
+                    stop: Arc::new(AtomicBool::new(false)),
+                    engine,
+                };
+                let outcome = download_artwork(&url, timeout, &abort).and_then(
+                    |(bytes, extension)| -> Result<PathBuf> {
+                        std::fs::create_dir_all(&directory)
+                            .with_context(|| format!("无法创建封面缓存目录 {}", directory.display()))?;
+                        let path = directory.join(format!("dlna-cover.{extension}"));
+                        std::fs::write(&path, &bytes)
+                            .with_context(|| format!("无法写入封面缓存 {}", path.display()))?;
+                        Ok(path)
+                    },
+                );
+                match outcome {
+                    Ok(path) => {
+                        tracing::info!(
+                            target: "dlna",
+                            path = %path.display(),
+                            "DLNA 已缓存发送端封面"
+                        );
+                        emit(DlnaEvent::Artwork {
+                            epoch,
+                            path: path.display().to_string(),
+                        });
+                    }
+                    Err(error) => tracing::warn!(
+                        target: "dlna",
+                        error = %format!("{error:#}"),
+                        "DLNA 封面下载失败（界面回退内嵌封面或占位图）"
+                    ),
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(target: "dlna", error = %error, "无法创建封面下载线程");
+        }
     }
 
     /// Override the HTTP connect/read inactivity timeout (tests, slow NAS).
@@ -295,6 +415,33 @@ impl DlnaPlayer {
         Ok(())
     }
 
+    /// Pause the decoder's PCM feed for `epoch`. The stream stays open, so a
+    /// following [`resume`](Self::resume) continues at the same position.
+    /// The core owns the transport clock; this only silences our output.
+    pub fn pause(&self, epoch: u64) {
+        if let Ok(guard) = self.current.lock()
+            && let Some(current) = guard.as_ref()
+            && current.epoch == epoch
+        {
+            current.paused.store(true, Ordering::Release);
+        }
+        // Drop the ~PCM_LEAD already queued so the pause is audible at once.
+        if self.engine.active_source() == Some(Source::Dlna) {
+            self.engine.flush_source(Source::Dlna);
+        }
+    }
+
+    /// Resume a paused decoder. The pacer forgets its old schedule, so the
+    /// resumed stream starts from "now" instead of replaying a backlog.
+    pub fn resume(&self, epoch: u64) {
+        if let Ok(guard) = self.current.lock()
+            && let Some(current) = guard.as_ref()
+            && current.epoch == epoch
+        {
+            current.paused.store(false, Ordering::Release);
+        }
+    }
+
     /// P2-1: opt-in auto-advance hook (default **off**). The host has no next
     /// URI in the 1.3.x control plane, so enabling this only changes the
     /// end-of-stream log; sender-driven Stop/SetURI/Play ordering is unchanged.
@@ -330,6 +477,7 @@ impl DlnaPlayer {
         let token = Arc::new(AtomicBool::new(false));
         let seek = Arc::new(Mutex::new(None));
         let abandoned = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let playing = Arc::new(AtomicBool::new(false));
         let track = Arc::new(track);
         {
@@ -338,9 +486,11 @@ impl DlnaPlayer {
                 .lock()
                 .map_err(|_| anyhow!("DLNA 播放器状态异常"))?;
             *guard = Some(CurrentPlayback {
+                epoch,
                 token: Arc::clone(&token),
                 seek: Arc::clone(&seek),
                 abandoned: Arc::clone(&abandoned),
+                paused: Arc::clone(&paused),
                 playing: Arc::clone(&playing),
             });
         }
@@ -348,11 +498,22 @@ impl DlnaPlayer {
         let engine = Arc::clone(&self.engine);
         let emit = Arc::clone(&self.emit);
         let gain_bits = Arc::clone(&self.volume_gain_bits);
+        let artwork_dir = self
+            .artwork_dir
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let timeout = Duration::from_millis(self.timeout_ms.load(Ordering::Acquire).max(1));
         let worker_playing = Arc::clone(&playing);
         let worker_token = Arc::clone(&token);
         let worker_abandoned = Arc::clone(&abandoned);
         let worker_seek = Arc::clone(&seek);
+        let worker_paused = Arc::clone(&paused);
+        let decoder_state = self
+            .decoder_state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         let spawn = std::thread::Builder::new()
             .name("fusionplay-dlna".to_owned())
             .spawn(move || {
@@ -362,13 +523,23 @@ impl DlnaPlayer {
                     &worker_token,
                     &worker_abandoned,
                     &worker_playing,
+                    &worker_paused,
                     epoch,
                     &track,
                     &gain_bits,
                     &worker_seek,
                     timeout,
+                    artwork_dir.as_deref(),
+                    decoder_state.as_ref(),
                 );
                 worker_playing.store(false, Ordering::Release);
+                // A superseded epoch must not report "finished": the core has
+                // already allocated a decoder for the newer track.
+                if !worker_abandoned.load(Ordering::Acquire)
+                    && let Some(sink) = decoder_state.as_ref()
+                {
+                    sink(epoch, &track.url, track.decoder_id, false);
+                }
                 let _ = result;
             });
         if let Err(error) = spawn {
@@ -405,11 +576,14 @@ fn run_track(
     stop: &Arc<AtomicBool>,
     abandoned: &Arc<AtomicBool>,
     playing: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
     epoch: u64,
     track: &DlnaTrack,
     gain_bits: &Arc<AtomicU32>,
     seek_slot: &Arc<Mutex<Option<u64>>>,
     timeout: Duration,
+    artwork_dir: Option<&Path>,
+    decoder_state: Option<&DecoderStateSink>,
 ) -> Result<PlaySummary> {
     let abort = Abort {
         stop: Arc::clone(stop),
@@ -441,8 +615,8 @@ fn run_track(
         };
         let outcome = match opened {
             Ok(opened) => decode_and_play(
-                engine, emit, &abort, playing, epoch, track, gain_bits, opened, request,
-                seek_slot,
+                engine, emit, &abort, playing, paused, epoch, track, gain_bits, opened, request,
+                seek_slot, artwork_dir, decoder_state,
             ),
             Err(error) => Err(error),
         };
@@ -519,6 +693,11 @@ fn run_track(
     let superseded = abandoned.load(Ordering::Acquire);
     if !superseded {
         if let Err(error) = &result {
+            tracing::warn!(
+                target: "dlna",
+                underruns = engine.status().underruns,
+                "DLNA 播放中止"
+            );
             emit(DlnaEvent::Error {
                 message: format!("DLNA 播放失败（{}）：{error:#}", track.url),
             });
@@ -546,18 +725,123 @@ fn run_track(
     result
 }
 
+/// Tell the control plane that this decoder produced audible PCM (`true`) so
+/// the sender's transport can leave `TRANSITIONING` and `GetPositionInfo` stops
+/// returning `RelTime = 0`.
+fn notify_decoder(sink: Option<&DecoderStateSink>, track: &DlnaTrack, ready: bool) {
+    if let Some(sink) = sink {
+        sink(track.epoch, &track.url, track.decoder_id, ready);
+    }
+}
+
+/// Pull a cover image through [`open_source`] (redirects, TLS, browser UA,
+/// abort handling) and return its bytes plus a file extension matching the
+/// declared media type.
+fn download_artwork(url: &str, timeout: Duration, abort: &Abort) -> Result<(Vec<u8>, &'static str)> {
+    let opened = open_source(url, timeout, abort)?;
+    let extension = match opened
+        .content_type
+        .as_deref()
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("image/png") => "png",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        Some("image/jpeg" | "image/jpg") => "jpg",
+        Some("image/bmp") => "bmp",
+        _ => "jpg",
+    };
+    let mut source = opened.source;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| anyhow!("读取封面数据失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() + read > MAX_ARTWORK_BYTES {
+            bail!("封面文件超过 {MAX_ARTWORK_BYTES} 字节上限");
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    if bytes.is_empty() {
+        bail!("封面响应为空");
+    }
+    Ok((bytes, extension))
+}
+
+/// Copy the stream's embedded cover art (ID3v2 `APIC` / FLAC `PICTURE` / MP4
+/// `covr`) into the artwork cache and tell the UI. Senders that omit
+/// `albumArtURI` from their DIDL metadata otherwise show no artwork at all.
+fn emit_embedded_artwork(
+    emit: &DlnaEventSink,
+    epoch: u64,
+    format: &mut dyn FormatReader,
+    artwork_dir: Option<&Path>,
+) {
+    let Some(directory) = artwork_dir else {
+        return;
+    };
+    // `metadata()` hands back a short-lived wrapper over the revision log.
+    let metadata = format.metadata();
+    let Some(visual) = metadata
+        .current()
+        .and_then(|revision| revision.media.visuals.first())
+    else {
+        return;
+    };
+    if visual.data.is_empty() || visual.data.len() > MAX_ARTWORK_BYTES {
+        return;
+    }
+    let extension = match visual
+        .media_type
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("image/png") => "png",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => "jpg",
+    };
+    if std::fs::create_dir_all(directory).is_err() {
+        return;
+    }
+    let path = directory.join(format!("dlna-cover.{extension}"));
+    if std::fs::write(&path, &visual.data).is_err() {
+        return;
+    }
+    tracing::info!(
+        target: "dlna",
+        media_type = visual.media_type.as_deref().unwrap_or(""),
+        bytes = visual.data.len(),
+        path = %path.display(),
+        "DLNA 已缓存内嵌封面"
+    );
+    emit(DlnaEvent::Artwork {
+        epoch,
+        path: path.display().to_string(),
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_and_play(
     engine: &Arc<AudioEngine>,
     emit: &DlnaEventSink,
     abort: &Abort,
     playing: &AtomicBool,
+    paused: &AtomicBool,
     epoch: u64,
     track: &DlnaTrack,
     gain_bits: &Arc<AtomicU32>,
     opened: OpenedMedia,
     request: PlaybackRequest,
     seek_slot: &Arc<Mutex<Option<u64>>>,
+    artwork_dir: Option<&Path>,
+    decoder_state: Option<&DecoderStateSink>,
 ) -> Result<DecodeOutcome> {
     let OpenedMedia {
         source,
@@ -581,6 +865,7 @@ fn decode_and_play(
             emit,
             abort,
             playing,
+            paused,
             epoch,
             track,
             gain_bits,
@@ -588,6 +873,7 @@ fn decode_and_play(
             bytes,
             request,
             seek_slot,
+            decoder_state,
         );
     }
 
@@ -617,7 +903,7 @@ fn decode_and_play(
         )
         .map_err(|error| {
             anyhow!(
-                "无法识别 DLNA 媒体格式（支持 mp3/flac/wav/aac/ogg/alac/aiff/mp4 音频与 FLV AAC/MP3 音频；不支持 HLS/视频）：{error}"
+                "无法识别 DLNA 媒体格式（支持 mp3/flac/wav/aac/ogg/alac/aiff/mp4 音频与 FLV AAC/MP3 音频；视频容器只播放其中的音轨；不支持 HLS）：{error}"
             )
         })?;
 
@@ -636,6 +922,10 @@ fn decode_and_play(
         .zip(params.sample_rate)
         .map(|(frames, rate)| frames.saturating_mul(1_000) / rate.max(1) as u64);
 
+    // Senders frequently omit `albumArtURI` from their DIDL metadata; the
+    // cover embedded in ID3v2 / FLAC / MP4 then still gives the UI art.
+    emit_embedded_artwork(emit, epoch, format.as_mut(), artwork_dir);
+
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .context("无法创建音频解码器（编解码器可能不受支持）")?;
@@ -645,6 +935,18 @@ fn decode_and_play(
         sample_rate = params.sample_rate.unwrap_or(0),
         channels = params.channels.as_ref().map(Channels::count).unwrap_or(0),
         "DLNA 解码器已创建"
+    );
+
+    tracing::info!(
+        target: "dlna",
+        title = track.title.as_deref().unwrap_or(""),
+        content_type = content_type.as_deref().unwrap_or(""),
+        content_length = content_length.unwrap_or(0),
+        duration_ms = track.duration_ms.unwrap_or(0),
+        probed_duration_ms = probed_duration_ms.unwrap_or(0),
+        start_ms,
+        byte_seekable,
+        "DLNA 流已打开"
     );
 
     let mut summary = PlaySummary {
@@ -664,6 +966,8 @@ fn decode_and_play(
     let mut consecutive_errors = 0u32;
     let mut last_state_update = Instant::now();
     let mut announced_playing = false;
+    let mut pacer = PcmPacer::new();
+    let started = Instant::now();
     let mut position_base_ms = request.base_ms;
     let mut skip_frames =
         request.skip_ms.saturating_mul(TARGET_RATE as u64) / 1_000;
@@ -699,12 +1003,15 @@ fn decode_and_play(
                     // resampler state and drop audio queued before the seek.
                     decoder.reset();
                     converter = None;
+                    pacer.reset();
                     engine.flush_source(Source::Dlna);
                     summary.decoded_frames = 0;
                     summary.output_frames = 0;
+                    summary.dropped_frames = 0;
                     position_base_ms = actual_ms;
                     skip_frames = 0;
                     announced_playing = true;
+                    notify_decoder(decoder_state, track, true);
                     tracing::info!(
                         target: "dlna",
                         seek_mode = "format",
@@ -826,8 +1133,23 @@ fn decode_and_play(
             announced_playing = true;
             playing.store(true, Ordering::Release);
             emit(DlnaEvent::Playback { epoch, playing: true });
+            // First audible PCM: the sender's transport may leave
+            // TRANSITIONING and start trusting GetPositionInfo.
+            notify_decoder(decoder_state, track, true);
         }
-        summary.push_frames(engine, epoch, volume_gain(gain_bits), &pcm);
+        if !summary.push_frames_paced(
+            &mut pacer,
+            engine,
+            abort,
+            seek_slot,
+            paused,
+            epoch,
+            volume_gain(gain_bits),
+            &pcm,
+        ) {
+            // Stopped/taken over or a seek arrived: let the loop head react.
+            continue;
+        }
         if last_state_update.elapsed() >= STATE_UPDATE_INTERVAL {
             last_state_update = Instant::now();
             emit_progress(emit, epoch, track, &summary, position_base_ms);
@@ -839,11 +1161,44 @@ fn decode_and_play(
         pcm.clear();
         converter.finish(&mut pcm)?;
         if !pcm.is_empty() && !abort.aborted() && skip_frames == 0 {
-            summary.push_frames(engine, epoch, volume_gain(gain_bits), &pcm);
+            summary.push_frames_paced(
+                &mut pacer,
+                engine,
+                abort,
+                seek_slot,
+                paused,
+                epoch,
+                volume_gain(gain_bits),
+                &pcm,
+            );
         }
     }
 
+    // The queue still holds the paced lead (~PCM_LEAD). Wait for the output
+    // worker to consume it: run_track flushes the ring when decoding ends.
+    pacer.finish(abort);
     summary.bytes_read = bytes.load(Ordering::Relaxed);
+    tracing::info!(
+        target: "dlna",
+        decoded_frames = summary.decoded_frames,
+        output_frames = summary.output_frames,
+        dropped_frames = summary.dropped_frames,
+        source_rate = summary.source_rate,
+        source_channels = summary.source_channels,
+        bytes_read = summary.bytes_read,
+        skipped_packets = summary.skipped_packets,
+        underruns = engine.status().underruns,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "DLNA 解码结束"
+    );
+    if summary.dropped_frames > 0 {
+        tracing::warn!(
+            target: "dlna",
+            dropped_frames = summary.dropped_frames,
+            active_source = ?engine.active_source(),
+            "DLNA PCM 在混音阶段被丢弃（DLNA 不是当前音频源）"
+        );
+    }
     emit_progress(emit, epoch, track, &summary, position_base_ms);
     Ok(DecodeOutcome::Finished {
         summary,
@@ -964,6 +1319,7 @@ fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn Med
         emit: &DlnaEventSink,
         abort: &Abort,
         playing: &AtomicBool,
+        paused: &AtomicBool,
         epoch: u64,
         track: &DlnaTrack,
         gain_bits: &Arc<AtomicU32>,
@@ -971,6 +1327,7 @@ fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn Med
         bytes: Arc<AtomicU64>,
         request: PlaybackRequest,
         seek_slot: &Arc<Mutex<Option<u64>>>,
+        decoder_state: Option<&DecoderStateSink>,
     ) -> Result<DecodeOutcome> {
         let mut stream = fusionplay_core::dlna_flv::FlvAudioStream::new(source);
         let info = stream
@@ -1012,6 +1369,8 @@ fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn Med
         let mut consecutive_errors = 0u32;
         let mut last_state_update = Instant::now();
         let mut announced_playing = false;
+        let mut pacer = PcmPacer::new();
+        let started = Instant::now();
         let position_base_ms = request.base_ms;
         let mut skip_frames =
             request.skip_ms.saturating_mul(TARGET_RATE as u64) / 1_000;
@@ -1126,12 +1485,24 @@ fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn Med
                 skip_frames = 0;
             }
 
-            summary.push_frames(engine, epoch, volume_gain(gain_bits), &pcm);
+            if !summary.push_frames_paced(
+                &mut pacer,
+                engine,
+                abort,
+                seek_slot,
+                paused,
+                epoch,
+                volume_gain(gain_bits),
+                &pcm,
+            ) {
+                continue;
+            }
 
             if !announced_playing {
                 announced_playing = true;
                 playing.store(true, Ordering::Release);
                 emit(DlnaEvent::Playback { epoch, playing: true });
+                notify_decoder(decoder_state, track, true);
             }
             if last_state_update.elapsed() >= STATE_UPDATE_INTERVAL {
                 last_state_update = Instant::now();
@@ -1143,11 +1514,42 @@ fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn Med
             pcm.clear();
             converter.finish(&mut pcm)?;
             if !pcm.is_empty() && !abort.aborted() {
-                summary.push_frames(engine, epoch, volume_gain(gain_bits), &pcm);
+                summary.push_frames_paced(
+                    &mut pacer,
+                    engine,
+                    abort,
+                    seek_slot,
+                    paused,
+                    epoch,
+                    volume_gain(gain_bits),
+                    &pcm,
+                );
             }
         }
 
+        pacer.finish(abort);
         summary.bytes_read = bytes.load(Ordering::Relaxed);
+        tracing::info!(
+            target: "dlna",
+            container = "flv",
+            decoded_frames = summary.decoded_frames,
+            output_frames = summary.output_frames,
+            dropped_frames = summary.dropped_frames,
+            source_rate = summary.source_rate,
+            source_channels = summary.source_channels,
+            bytes_read = summary.bytes_read,
+            skipped_packets = summary.skipped_packets,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "DLNA 解码结束"
+        );
+        if summary.dropped_frames > 0 {
+            tracing::warn!(
+                target: "dlna",
+                dropped_frames = summary.dropped_frames,
+                active_source = ?engine.active_source(),
+                "DLNA PCM 在混音阶段被丢弃（DLNA 不是当前音频源）"
+            );
+        }
         emit_progress(emit, epoch, track, &summary, position_base_ms);
         Ok(DecodeOutcome::Finished { summary, position_base_ms })
     }
@@ -1233,6 +1635,90 @@ fn estimate_seek_target(
     })
 }
 
+/// Paces PCM handed to the engine against the monotonic clock.
+///
+/// The engine never blocks its producer: `AudioRing::push` drops the oldest
+/// samples when full. A decode loop that feeds it as fast as symphonia can
+/// decode therefore throws away everything but the tail. Scheduling each
+/// write at its media timestamp keeps the queued lead at [`PCM_LEAD`], which
+/// is what makes DLNA playback run in real time like the fnOS host does.
+struct PcmPacer {
+    /// Wall-clock instant by which the *next* write must have been issued.
+    next: Option<Instant>,
+}
+
+impl PcmPacer {
+    fn new() -> Self {
+        Self { next: None }
+    }
+
+    /// Block until the schedule is at most [`PCM_LEAD`] ahead of now.
+    /// Returns `false` when playback was stopped/taken over or a seek is
+    /// pending (the caller must stop pushing and let the loop react).
+    fn wait(
+        &mut self,
+        abort: &Abort,
+        seek_slot: &Mutex<Option<u64>>,
+        paused: &AtomicBool,
+    ) -> bool {
+        loop {
+            if abort.aborted()
+                || seek_slot.lock().map(|slot| slot.is_some()).unwrap_or(false)
+            {
+                return false;
+            }
+            if paused.load(Ordering::Acquire) {
+                // A pause can last arbitrarily long. Forget the schedule so the
+                // resume picks up from "now" instead of dumping an overdue
+                // backlog into the ring at once.
+                self.next = None;
+                std::thread::sleep(CONTROL_POLL);
+                continue;
+            }
+            let Some(next) = self.next else {
+                return true;
+            };
+            let remaining = next
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(PCM_LEAD);
+            if remaining.is_zero() {
+                return true;
+            }
+            std::thread::sleep(remaining.min(CONTROL_POLL));
+        }
+    }
+
+    /// Advance the schedule by the media duration just queued. A stalled
+    /// producer (slow network, paused device) rebases on `now` instead of
+    /// dumping overdue audio to catch up.
+    fn schedule(&mut self, frames: usize) {
+        let now = Instant::now();
+        let base = self.next.unwrap_or(now).max(now);
+        self.next = Some(base + Duration::from_secs_f64(frames as f64 / f64::from(TARGET_RATE)));
+    }
+
+    /// Let the output worker consume the queued lead before the caller
+    /// releases the lease and flushes the ring, so the track's tail is not
+    /// cut by the end-of-stream flush.
+    fn finish(&mut self, abort: &Abort) {
+        let Some(deadline) = self.next.map(|next| next + PCM_LEAD) else {
+            return;
+        };
+        while !abort.aborted() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(deadline.saturating_duration_since(now).min(CONTROL_POLL));
+        }
+    }
+
+    /// A seek invalidates the old stream position; start the schedule fresh.
+    fn reset(&mut self) {
+        self.next = None;
+    }
+}
+
 #[derive(Default)]
 struct PlaySummary {
     source_rate: u32,
@@ -1240,6 +1726,9 @@ struct PlaySummary {
     duration_ms: u64,
     decoded_frames: u64,
     output_frames: u64,
+    /// Frames written while DLNA was not the engine's active source; the
+    /// mixer drops those, so a non-zero value explains silent playback.
+    dropped_frames: u64,
     skipped_packets: u64,
     bytes_read: u64,
 }
@@ -1249,7 +1738,11 @@ impl PlaySummary {
         if pcm.len() < TARGET_CHANNELS as usize {
             return;
         }
-        self.output_frames += (pcm.len() / TARGET_CHANNELS as usize) as u64;
+        let frames = (pcm.len() / TARGET_CHANNELS as usize) as u64;
+        if !engine.is_active_source(Source::Dlna) {
+            self.dropped_frames += frames;
+        }
+        self.output_frames += frames;
         engine.write_dlna_pcm(
             epoch,
             gain,
@@ -1263,6 +1756,31 @@ impl PlaySummary {
         start_position_ms.saturating_add(
             self.output_frames.saturating_mul(1_000) / TARGET_RATE as u64,
         )
+    }
+
+    /// Hand one decoded block to the engine at playback speed, in batches no
+    /// larger than [`PCM_BATCH_FRAMES`]. Returns `false` when the block was
+    /// cut short by a stop/takeover or a pending seek.
+    #[allow(clippy::too_many_arguments)]
+    fn push_frames_paced(
+        &mut self,
+        pacer: &mut PcmPacer,
+        engine: &AudioEngine,
+        abort: &Abort,
+        seek_slot: &Mutex<Option<u64>>,
+        paused: &AtomicBool,
+        epoch: u64,
+        gain: f32,
+        pcm: &[f32],
+    ) -> bool {
+        for chunk in pcm.chunks(PCM_BATCH_FRAMES * TARGET_CHANNELS as usize) {
+            if !pacer.wait(abort, seek_slot, paused) {
+                return false;
+            }
+            self.push_frames(engine, epoch, gain, chunk);
+            pacer.schedule(chunk.len() / TARGET_CHANNELS as usize);
+        }
+        true
     }
 }
 
@@ -1316,21 +1834,10 @@ fn validate_track(track: &DlnaTrack) -> Result<()> {
         if content_type.contains("mpegurl") {
             bail!("DLNA HLS 播放列表暂不支持，请使用音频文件直链：{uri}");
         }
-        if content_type.starts_with("video/") && !is_flv_content_type(&content_type) {
-            bail!(
-                "DLNA 视频暂不支持（仅支持音频：mp3/flac/wav/aac/ogg/alac/aiff/mp4 音轨，以及网易云常用的 FLV 音频（AAC/MP3））：{uri}"
-            );
-        }
-    }
-    let flv_audio = path_lower.ends_with(".flv")
-        || track
-            .content_type
-            .as_deref()
-            .is_some_and(is_flv_content_type);
-    if track.media_kind.eq_ignore_ascii_case("video") && !flv_audio {
-        bail!(
-            "DLNA 视频暂不支持（仅支持音频：mp3/flac/wav/aac/ogg/alac/aiff/mp4 音轨，以及网易云常用的 FLV 音频（AAC/MP3））：{uri}"
-        );
+        // Video containers (`video/mp4`, `video/flv`, …) are accepted: only
+        // their audio track is decoded, so a music app that wraps audio in a
+        // video container still plays. Demuxers we do not have (mkv/ts/avi)
+        // fail later with the explicit probe error.
     }
     Ok(())
 }
@@ -2015,14 +2522,6 @@ fn user_agent_override(variable: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn is_flv_content_type(content_type: &str) -> bool {
-    let mime = content_type.split(';').next().unwrap_or("").trim();
-    matches!(
-        mime.to_ascii_lowercase().as_str(),
-        "video/flv" | "video/x-flv" | "application/x-flv"
-    )
 }
 
 /// Issue the media request, following redirects and the one-time 401/403 UA
@@ -2885,19 +3384,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hls_and_video_with_actionable_reasons() {
+    fn rejects_hls_but_accepts_video_containers_for_audio_only_playback() {
         let hls = validate("http://127.0.0.1:1/live.m3u8")
             .unwrap_err()
             .to_string();
         assert!(hls.contains("HLS"), "got: {hls}");
         let mut video_track = track("http://127.0.0.1:1/movie.mp4");
         video_track.content_type = Some("video/mp4".to_string());
-        let video = validate_track(&video_track).unwrap_err().to_string();
-        assert!(video.contains("视频"), "got: {video}");
+        validate_track(&video_track).expect("video/mp4 plays its audio track");
         let mut kind_video = track("http://127.0.0.1:1/item");
         kind_video.media_kind = "video".to_string();
-        let video = validate_track(&kind_video).unwrap_err().to_string();
-        assert!(video.contains("视频"), "got: {video}");
+        validate_track(&kind_video).expect("videoItem plays its audio track");
     }
 
     #[test]

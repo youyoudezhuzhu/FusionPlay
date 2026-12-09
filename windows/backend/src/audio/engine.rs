@@ -43,7 +43,7 @@ const RING_TARGET_MS: usize = 120;
 
 /// Ring capacity in ms. Overflow drops the oldest whole frames so latency
 /// stays bounded after a scheduler stall instead of drifting behind forever.
-const RING_CAPACITY_MS: usize = 500;
+const RING_CAPACITY_MS: usize = 1_000;
 
 /// How long without new audio before the output is considered idle (not
 /// starving), so a paused receiver does not accumulate underruns.

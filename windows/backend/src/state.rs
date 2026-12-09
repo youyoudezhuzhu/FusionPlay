@@ -717,6 +717,19 @@ impl Inner {
         }
     }
 
+    /// Embedded cover extracted by the decoder (the sender's DIDL carried no
+    /// usable `albumArtURI`). Scoped to the epoch so a late extraction cannot
+    /// paint over the next track.
+    fn dlna_player_artwork(&mut self, epoch: u64, path: String) {
+        if !self.epoch_matches(SourceKey::Dlna, Some(epoch)) {
+            return;
+        }
+        self.snapshot_mut(SourceKey::Dlna).playback.cover_art = Some(path);
+        if self.foreground == Some(SourceKey::Dlna) {
+            self.project();
+        }
+    }
+
     fn dlna_player_playback(&mut self, epoch: u64, playing: bool) {
         if !self.epoch_matches(SourceKey::Dlna, Some(epoch)) {
             return;
@@ -1053,6 +1066,7 @@ impl RuntimeState {
                 duration_ms,
             } => inner.dlna_player_progress(epoch, position_ms, duration_ms),
             DlnaEvent::Playback { epoch, playing } => inner.dlna_player_playback(epoch, playing),
+            DlnaEvent::Artwork { epoch, path } => inner.dlna_player_artwork(epoch, path),
             DlnaEvent::Error { message } => inner.set_error(message),
             DlnaEvent::Stopped { epoch } => inner.dlna_player_stopped(epoch),
         }

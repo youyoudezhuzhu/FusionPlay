@@ -115,17 +115,33 @@ impl ProtocolHosts {
                 status.mode
             ),
         );
+        // The UI log above stays in the event stream; mirror it into the file
+        // log so "no sound" reports can tell null/device mode from PCM bugs.
+        tracing::info!(
+            target: "audio",
+            device = status.device_name.as_deref().unwrap_or(""),
+            sample_rate = status.sample_rate,
+            channels = status.channels,
+            mode = %status.mode,
+            "音频输出已就绪"
+        );
 
         let arbiter = Arc::new(Arbiter::new());
         let emit_ui = Arc::clone(&ui);
+        let dlna_state = Arc::clone(&state);
         let dlna = DlnaPlayer::new(
             Arc::clone(&engine),
             Arc::new(move |event: DlnaEvent| {
                 if let DlnaEvent::Error { message } = &event {
                     emit_ui.log(LogLevel::Error, "dlna", message);
                 }
+                // Progress/playback/artwork feed the UI snapshot. Without
+                // this the DLNA progress bar stays at 0 and the cover never
+                // updates after the DIDL metadata is ingested.
+                dlna_state.ingest_dlna_event(event);
             }),
         );
+        dlna.set_artwork_dir(config.data_dir.join("artwork"));
 
         let hosts = Arc::new(Self {
             config: config.clone(),
@@ -141,6 +157,41 @@ impl ProtocolHosts {
             self_weak: OnceLock::new(),
         });
         let _ = hosts.self_weak.set(Arc::downgrade(&hosts));
+        // The DLNA control plane must learn when our decoder is audible: until
+        // then the sender's transport stays TRANSITIONING and GetPositionInfo
+        // reports RelTime = 0.
+        let weak = hosts.weak();
+        hosts.dlna.set_decoder_state_sink(Arc::new(
+            move |epoch: u64, uri: &str, decoder_id: Option<u64>, ready: bool| {
+                if let Some(hosts) = weak.upgrade() {
+                    let command = if ready {
+                        "dlna_audio_ready"
+                    } else {
+                        "dlna_audio_finished"
+                    };
+                    let payload = json!({
+                        "command": command,
+                        "epoch": epoch,
+                        "uri": uri,
+                        "decoder_id": decoder_id,
+                    });
+                    tracing::debug!(
+                        target: "dlna",
+                        command,
+                        epoch,
+                        decoder_id = decoder_id.unwrap_or(0),
+                        "DLNA 解码器状态上报"
+                    );
+                    if let Err(error) = hosts.send_core_command(payload) {
+                        tracing::debug!(
+                            target: "dlna",
+                            error = %format!("{error:#}"),
+                            "DLNA 解码器状态上报失败"
+                        );
+                    }
+                }
+            },
+        ));
         hosts.install_suspend_hooks();
         hosts.apply(settings, receiver_name)?;
         Ok(hosts)
@@ -466,8 +517,37 @@ impl ProtocolHosts {
                 }
             }
             "dlna_media" if value["metadata_only"] != true => {
+                tracing::info!(
+                    target: "dlna",
+                    title = value.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    artist = value.get("artist").and_then(|v| v.as_str()).unwrap_or(""),
+                    album = value.get("album").and_then(|v| v.as_str()).unwrap_or(""),
+                    artwork_url = value
+                        .get("artwork_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    lyrics_chars = value
+                        .get("lyrics_text")
+                        .and_then(|v| v.as_str())
+                        .map(|lyrics| lyrics.chars().count())
+                        .unwrap_or(0),
+                    lyrics_uri = value
+                        .get("lyrics_uri")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    media_kind = value
+                        .get("media_kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    content_type = value
+                        .get("content_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    "DLNA 媒体元数据"
+                );
                 let track = DlnaTrack {
                     epoch,
+                    decoder_id: value.get("decoder_id").and_then(Value::as_u64),
                     url: value
                         .get("url")
                         .and_then(Value::as_str)
@@ -497,9 +577,29 @@ impl ProtocolHosts {
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                 };
+                let media_url = track.url.clone();
+                if let Some(artwork) = string_field(value, "artwork_url")
+                    .and_then(|artwork| absolute_artwork_url(&artwork, &media_url))
+                {
+                    // The sender's cover URL is fetched by the host: its CDN
+                    // may reject the UI's plain request (UA/escaped URI), and
+                    // the UI reads a local file reliably.
+                    self.dlna.fetch_artwork(epoch, artwork);
+                }
                 if let Err(error) = self.dlna.play_track(track) {
                     self.state
                         .set_last_error(Some(format!("DLNA 播放失败：{error:#}")));
+                }
+            }
+            "dlna_rate" => {
+                // AVTransport Play/Pause from the sender (or a fold-back of
+                // our own UI command). Without this the decoder kept feeding
+                // PCM while the sender showed "paused".
+                let rate = value.get("rate").and_then(Value::as_f64).unwrap_or(1.0);
+                if rate > 0.0 {
+                    self.dlna.resume(epoch);
+                } else {
+                    self.dlna.pause(epoch);
                 }
             }
             "dlna_seek" => {
@@ -689,6 +789,38 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .filter(|text| !text.is_empty())
+}
+
+/// Resolve the DIDL `albumArtURI` against the media URL. Senders use absolute
+/// URLs, protocol-relative URLs and plain relative paths interchangeably, and
+/// some leave the XML escape for `&` in place.
+fn absolute_artwork_url(artwork: &str, media_url: &str) -> Option<String> {
+    let artwork = artwork
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&");
+    if artwork.is_empty() {
+        return None;
+    }
+    let lower = artwork.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+    {
+        return Some(artwork);
+    }
+    let (scheme, rest) = media_url.split_once("://")?;
+    if artwork.starts_with("//") {
+        return Some(format!("{scheme}:{artwork}"));
+    }
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let origin = format!("{scheme}://{}", &rest[..authority_end]);
+    if artwork.starts_with('/') {
+        return Some(format!("{origin}{artwork}"));
+    }
+    let path_end = media_url.rfind('/')?;
+    Some(format!("{}{artwork}", &media_url[..=path_end]))
 }
 
 fn source_from_str(source: &str) -> Option<Source> {
