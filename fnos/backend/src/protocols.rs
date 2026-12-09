@@ -448,7 +448,7 @@ impl ProtocolHosts {
     }
 
     fn stop_hosts(&self) {
-        if let Some(mut handle) = self.miplay.lock().unwrap().take() {
+        if let Some(handle) = self.miplay.lock().unwrap().take() {
             handle.controller.stop();
             drop(handle.receiver);
             // Give media workers a moment to observe shutdown before the next

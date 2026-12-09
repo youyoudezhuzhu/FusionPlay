@@ -80,11 +80,9 @@ pub fn init(dir: &Path, level: &str, max_bytes: u64, keep_bytes: u64) -> Result<
         .name("log-housekeeping".into())
         .spawn(move || loop {
             let _ = sink.maintain();
-            if !worker {
-                // fnOS and startup stderr keep the original inode open for append.
-                if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&lifecycle) {
-                    let _ = shared_logging::trim(&mut file, 5 * MIB, MIB);
-                }
+            // fnOS and startup stderr keep the original inode open for append.
+            if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&lifecycle) {
+                let _ = shared_logging::trim(&mut file, 5 * MIB, MIB);
             }
             std::thread::sleep(std::time::Duration::from_secs(30));
         })?;
