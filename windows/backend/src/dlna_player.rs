@@ -37,10 +37,11 @@
 //!
 //! # Error handling contract
 //!
-//! * Empty/illegal URIs, HLS and video are rejected **synchronously** by
+//! * Empty/illegal URIs and HLS are rejected **synchronously** by
 //!   [`DlnaPlayer::play_track`] before any network or audio activity; the
-//!   caller maps the `Err` into `lastError`. `http://` and `https://` media are
-//!   both accepted (TLS certificates are always checked).
+//!   caller maps the `Err` into `lastError`. Video containers are accepted and
+//!   play their audio track. `http://` and `https://` media are both accepted
+//!   (TLS certificates are always checked).
 //! * Background failures (timeouts, truncated bodies, non-200 responses,
 //!   unsupported codecs) are reported through [`DlnaEvent::Error`] and always
 //!   finish with `Playback { playing: false }` + `Stopped`.

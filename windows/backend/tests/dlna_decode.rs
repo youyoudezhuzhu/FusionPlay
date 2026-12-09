@@ -653,22 +653,18 @@ fn http_error_is_reported_through_the_event_sink() {
 #[test]
 fn rejects_unsupported_media_synchronously() {
     let harness = Harness::new();
+    // Video containers are accepted on purpose (only their audio track is
+    // decoded), so the synchronous contract covers invalid URIs and HLS.
     let cases = [
-        (
-            "https://nas_name/a.mp3".to_string(),
-            "主机名非法",
-            "audio",
-        ),
-        ("http://127.0.0.1:1/live.m3u8".to_string(), "HLS", "audio"),
-        ("http://127.0.0.1:1/movie.mp4".to_string(), "视频", "video"),
-        ("   ".to_string(), "为空", "audio"),
+        ("https://nas_name/a.mp3".to_string(), "主机名非法"),
+        ("http://127.0.0.1:1/live.m3u8".to_string(), "HLS"),
+        ("   ".to_string(), "为空"),
     ];
-    for (url, expected, media_kind) in cases {
+    for (url, expected) in cases {
         let error = harness
             .play_track(DlnaTrack {
                 url: url.clone(),
-                media_kind: media_kind.to_string(),
-                content_type: (media_kind == "video").then(|| "video/mp4".to_string()),
+                media_kind: "audio".to_string(),
                 ..DlnaTrack::default()
             })
             .expect_err(&format!("{url} should be rejected"));
