@@ -903,6 +903,233 @@ fn emit_embedded_artwork(
     });
 }
 
+/// Bilibili and similar video senders put no `albumArtURI` in their DIDL, and
+/// symphonia's isomp4 demuxer does not surface the `covr` item, so read the
+/// cover straight out of the container on a side connection.
+fn spawn_mp4_cover(
+    emit: &DlnaEventSink,
+    epoch: u64,
+    uri: &str,
+    directory: &Path,
+    engine: &Arc<AudioEngine>,
+    stop: &Arc<AtomicBool>,
+) {
+    let emit = Arc::clone(emit);
+    let directory = directory.to_path_buf();
+    let uri = uri.to_owned();
+    let abort = Abort {
+        stop: Arc::clone(stop),
+        engine: Arc::clone(engine),
+    };
+    let spawned = std::thread::Builder::new()
+        .name("fusionplay-mp4-cover".to_owned())
+        .spawn(move || {
+            let outcome = mp4_cover(&uri, DEFAULT_TIMEOUT, &abort).and_then(
+                |cover| -> Result<Option<PathBuf>> {
+                    let Some((bytes, extension)) = cover else {
+                        return Ok(None);
+                    };
+                    std::fs::create_dir_all(&directory).with_context(|| {
+                        format!("无法创建封面缓存目录 {}", directory.display())
+                    })?;
+                    // Distinct suffix from the metadata-derived cover: the UI
+                    // image cache is keyed by path, and two writers must never
+                    // clobber one file.
+                    let path = directory.join(format!("dlna-cover-{epoch}-mp4.{extension}"));
+                    std::fs::write(&path, &bytes)
+                        .with_context(|| format!("无法写入封面缓存 {}", path.display()))?;
+                    prune_artwork(&directory, epoch);
+                    Ok(Some(path))
+                },
+            );
+            match outcome {
+                Ok(Some(path)) => {
+                    tracing::info!(
+                        target: "dlna",
+                        path = %path.display(),
+                        "DLNA 已缓存 MP4 内嵌封面"
+                    );
+                    emit(DlnaEvent::Artwork {
+                        epoch,
+                        path: path.display().to_string(),
+                    });
+                }
+                Ok(None) => tracing::info!(target: "dlna", "DLNA MP4 中没有内嵌封面（covr）"),
+                Err(error) => tracing::warn!(
+                    target: "dlna",
+                    error = %format!("{error:#}"),
+                    "DLNA MP4 内嵌封面读取失败"
+                ),
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "dlna", error = %error, "无法创建 MP4 封面线程");
+    }
+}
+
+/// Walk the top-level boxes to `moov`, then look for `udta/meta/ilst/covr`.
+fn mp4_cover(
+    uri: &str,
+    timeout: Duration,
+    abort: &Abort,
+) -> Result<Option<(Vec<u8>, &'static str)>> {
+    let mut opened = open_source(uri, timeout, abort)?;
+    // A sequential-only server would have to stream the whole file to reach
+    // the box headers, so cover extraction is not attempted there.
+    if !opened.byte_seekable {
+        return Ok(None);
+    }
+    let length = opened.source.byte_len();
+    let Some((offset, size)) = find_top_level_box(&mut *opened.source, b"moov", length)? else {
+        return Ok(None);
+    };
+    /// A `moov` holding long sample tables is a few MB; anything beyond this
+    /// is not worth a second download for a JPEG.
+    const MAX_MOOV_BYTES: u64 = 16 * 1024 * 1024;
+    if size > MAX_MOOV_BYTES {
+        return Ok(None);
+    }
+    let mut body = vec![0u8; size as usize];
+    opened.source.seek(SeekFrom::Start(offset))?;
+    opened.source.read_exact(&mut body)?;
+    Ok(cover_in_moov(&body))
+}
+
+/// Return `(body_offset, body_len)` of the first top-level box named `wanted`.
+fn find_top_level_box(
+    source: &mut dyn MediaSource,
+    wanted: &[u8; 4],
+    length: Option<u64>,
+) -> io::Result<Option<(u64, u64)>> {
+    let mut offset = 0u64;
+    loop {
+        if let Some(length) = length
+            && offset + 8 > length
+        {
+            return Ok(None);
+        }
+        let Some((kind, header_len, body_len)) = read_box_header(source, offset, length)? else {
+            return Ok(None);
+        };
+        if &kind == wanted {
+            return Ok(Some((offset + header_len, body_len)));
+        }
+        offset = offset
+            .checked_add(header_len + body_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MP4 box 偏移溢出"))?;
+    }
+}
+
+/// Read a box header at `offset`. `Ok(None)` means "no more boxes" (truncated
+/// or past the end), not an error.
+fn read_box_header(
+    source: &mut dyn MediaSource,
+    offset: u64,
+    length: Option<u64>,
+) -> io::Result<Option<([u8; 4], u64, u64)>> {
+    source.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 16];
+    if !read_header_bytes(source, &mut header[..8])? {
+        return Ok(None);
+    }
+    let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+    let mut header_len = 8u64;
+    if size == 1 {
+        // 64-bit `largesize` follows the type.
+        if !read_header_bytes(source, &mut header[8..16])? {
+            return Ok(None);
+        }
+        size = u64::from_be_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]);
+        header_len = 16;
+    } else if size == 0 {
+        // The box runs to the end of the file.
+        let Some(length) = length else {
+            return Ok(None);
+        };
+        size = length.saturating_sub(offset);
+    }
+    if size < header_len {
+        return Ok(None);
+    }
+    Ok(Some((
+        [header[4], header[5], header[6], header[7]],
+        header_len,
+        size - header_len,
+    )))
+}
+
+fn read_header_bytes(source: &mut dyn MediaSource, buffer: &mut [u8]) -> io::Result<bool> {
+    match source.read_exact(buffer) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Find the first child box named `wanted` inside an in-memory box body.
+fn child_box<'a>(mut body: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
+    while body.len() >= 8 {
+        let size32 = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        let (header_len, size) = if size32 == 1 {
+            if body.len() < 16 {
+                return None;
+            }
+            (
+                16usize,
+                u64::from_be_bytes(body[8..16].try_into().ok()?) as usize,
+            )
+        } else if size32 == 0 {
+            (8usize, body.len())
+        } else {
+            (8usize, size32)
+        };
+        if size < header_len || size > body.len() {
+            return None;
+        }
+        if &body[4..8] == wanted {
+            return Some(&body[header_len..size]);
+        }
+        body = &body[size..];
+    }
+    None
+}
+
+/// Pull the first `covr` item out of a `moov` box body.
+fn cover_in_moov(moov: &[u8]) -> Option<(Vec<u8>, &'static str)> {
+    // ISO-BMFF puts the item list under `moov/udta/meta`; Nero's variant puts
+    // `meta` directly under `moov`.
+    let meta = child_box(moov, b"udta")
+        .and_then(|udta| child_box(udta, b"meta"))
+        .or_else(|| child_box(moov, b"meta"))?;
+    // `meta` is a FullBox: 4 bytes of version/flags precede its children.
+    let ilst = child_box(meta.get(4..)?, b"ilst")?;
+    let covr = child_box(ilst, b"covr")?;
+    let data = child_box(covr, b"data")?;
+    // `data` fields: 4 bytes type indicator (13 = JPEG, 14 = PNG, 27 = BMP)
+    // and 4 bytes locale/reserved.
+    if data.len() <= 8 {
+        return None;
+    }
+    let payload = &data[8..];
+    if payload.len() > MAX_ARTWORK_BYTES {
+        return None;
+    }
+    Some((payload.to_vec(), image_extension(payload)))
+}
+
+fn image_extension(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_and_play(
     engine: &Arc<AudioEngine>,
@@ -952,6 +1179,17 @@ fn decode_and_play(
             seek_slot,
             decoder_state,
         );
+    }
+
+    // Senders such as Bilibili ship no `albumArtURI` and symphonia's isomp4
+    // demuxer never reports a visual, so a cover in the container would
+    // otherwise be invisible. Skip it when the sender supplied artwork.
+    if let Some(directory) = artwork_dir
+        && track.artwork_url.is_none()
+        && prefix.len() >= 8
+        && &prefix[4..8] == b"ftyp"
+    {
+        spawn_mp4_cover(emit, epoch, &track.url, directory, engine, &abort.stop);
     }
 
     let mut hint = Hint::new();
@@ -1405,9 +1643,10 @@ impl MediaSource for PrefixedMediaSource {
 }
 
 /// Reads the first bytes of a media stream so the caller can sniff the
-/// container, then hands back a source that replays them.
+/// container (`FLV`, `ftyp` at offset 4), then hands back a source that
+/// replays them.
 fn read_prefix(mut source: Box<dyn MediaSource>) -> Result<(Vec<u8>, Box<dyn MediaSource>)> {
-    const SNIFF_BYTES: usize = 4;
+    const SNIFF_BYTES: usize = 12;
     let mut prefix = vec![0u8; SNIFF_BYTES];
     let mut filled = 0;
     while filled < SNIFF_BYTES {
