@@ -131,6 +131,7 @@ class SettingsStore(
             miPlayDeviceIdentity = MiPlayDeviceIdentity.fromPersistedValue(
                 root["miPlayDeviceIdentity"]?.jsonPrimitive?.contentOrNull,
             ),
+            miPlaySyncOffsetMs = root["miPlaySyncOffsetMs"]?.jsonPrimitive?.intOrNull ?: 0,
             airPlayEnabled = root["airPlayEnabled"]?.jsonPrimitive?.booleanOrNull ?: true,
             dlnaEnabled = root["dlnaEnabled"]?.jsonPrimitive?.booleanOrNull ?: true,
         )
@@ -147,6 +148,7 @@ class SettingsStore(
             "miPlayDeviceIdentity",
             settings.miPlayDeviceIdentity.persistedValue,
         )
+        put("miPlaySyncOffsetMs", settings.miPlaySyncOffsetMs)
         put("airPlayEnabled", settings.airPlayEnabled)
         put("dlnaEnabled", settings.dlnaEnabled)
     }

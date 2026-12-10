@@ -62,6 +62,10 @@ class NativeAppController extends FusionPlayController {
       _invoke('setMiPlayDeviceIdentity', {'value': identity.persistedValue});
 
   @override
+  Future<void> setMiPlaySyncOffsetMs(int milliseconds) =>
+      _invoke('setMiPlaySyncOffsetMs', {'value': milliseconds});
+
+  @override
   Future<void> playback(PlaybackCommand command) =>
       _invoke('playback', {'command': command.name});
 

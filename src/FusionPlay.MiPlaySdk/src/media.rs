@@ -622,6 +622,15 @@ impl MiPlayPresentationClock {
         )
     }
 
+    /// Sender's presentation offset plus the user's calibration. Every
+    /// scheduling decision goes through this so a live calibration change
+    /// moves the target without restarting the media session.
+    fn effective_presentation_offset_micros(&self) -> i64 {
+        self.presentation_offset_micros
+            .load(Ordering::Acquire)
+            .saturating_add(miplay_sync_offset_micros())
+    }
+
     fn clock_model_snapshot(&self) -> (i64, i64, i64) {
         loop {
             let before = self.clock_model_revision.load(Ordering::Acquire);
@@ -2020,9 +2029,25 @@ impl PcmQueue {
     }
 }
 
-fn synchronized_buffer_frames(output_latency_millis: f64) -> usize {
-    let queue_latency_millis = (MIPLAY_GROUP_PLAY_DELAY_MILLIS as f64 - output_latency_millis)
+fn queue_latency_millis(output_latency_millis: f64, sync_offset_millis: i64) -> f64 {
+    let base = (MIPLAY_GROUP_PLAY_DELAY_MILLIS as f64 - output_latency_millis)
         .max(MIPLAY_MINIMUM_QUEUE_DELAY_MILLIS as f64);
+    // The fallback buffer window has no sender clock to align to, so the
+    // calibration shifts the playout start there too: more buffer means the
+    // first frame is heard later. Never go under the minimum queue delay (it
+    // guards against underruns) or above the queue capacity (otherwise
+    // `ready_to_play` could never be satisfied).
+    (base + sync_offset_millis as f64).clamp(
+        MIPLAY_MINIMUM_QUEUE_DELAY_MILLIS as f64,
+        MIPLAY_MAX_BUFFER_MILLIS as f64 - 50.0,
+    )
+}
+
+fn synchronized_buffer_frames(output_latency_millis: f64) -> usize {
+    let queue_latency_millis = queue_latency_millis(
+        output_latency_millis,
+        miplay_sync_offset_millis(),
+    );
     (MIPLAY_SOURCE_SAMPLE_RATE as f64 * queue_latency_millis / 1_000.0).round() as usize
 }
 
@@ -2044,7 +2069,7 @@ fn observe_queue(
     let offset = clock
         .presentation_offset_valid
         .load(Ordering::Acquire)
-        .then(|| clock.presentation_offset_micros.load(Ordering::Acquire));
+        .then(|| clock.effective_presentation_offset_micros());
     let now = clock.synchronized_server_now_micros();
     let target_timer = pts.zip(offset).map(|(p, o)| p + o as f64);
     let error = target_timer
@@ -2212,7 +2237,10 @@ const MIPLAY_SOURCE_SAMPLE_RATE: usize = MIPLAY_SAMPLE_RATE_HZ as usize;
 const MIPLAY_SOURCE_CHANNELS: usize = 2;
 const MIPLAY_GROUP_PLAY_DELAY_MILLIS: usize = 800;
 const MIPLAY_MINIMUM_QUEUE_DELAY_MILLIS: usize = 650;
-const MIPLAY_MAX_BUFFER_MILLIS: usize = 1_500;
+// Large enough to honour the full ±1 s sync calibration on top of the 800 ms
+// group delay plus the worst-case output latency (250 ms). The operating
+// queue depth stays around the group delay; this is only the hard cap.
+const MIPLAY_MAX_BUFFER_MILLIS: usize = 2_200;
 const MIPLAY_MAX_OUTPUT_LATENCY_MILLIS: f64 = 250.0;
 #[cfg(not(target_os = "android"))]
 const MIPLAY_SYNC_DEADBAND_MILLIS: usize = 2;
@@ -2252,6 +2280,35 @@ const MIPLAY_MINIMUM_BITRATE_WINDOW: StdDuration = StdDuration::from_millis(250)
 const MIPLAY_RTP_REGRESSION_SAMPLES: usize = 128;
 const MIPLAY_OUTPUT_LATENCY_REFRESH_CALLBACKS: u32 = 64;
 const MIPLAY_OUTPUT_LATENCY_SMOOTHING: f64 = 0.2;
+pub const MIPLAY_SYNC_OFFSET_MAX_MILLIS: i64 = 1_000;
+
+/// User calibration for the constant playout offset between this receiver and
+/// the sender's grouped devices (e.g. a real Xiaomi speaker in 妙播 multi-room).
+///
+/// Xiaomi schedules every receiver against the same presentation clock, so a
+/// device that leads the group always starts early by the same amount. The
+/// correct value depends on the host's output pipeline and the other speakers,
+/// cannot be derived from the protocol, and stays constant for a given setup.
+/// Positive values make FusionPlay play later; the host persists it and calls
+/// [`set_miplay_sync_offset_ms`] live, so calibrating while casting does not
+/// restart the media session.
+static MIPLAY_SYNC_OFFSET_MILLIS: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_miplay_sync_offset_ms(milliseconds: i64) {
+    MIPLAY_SYNC_OFFSET_MILLIS.store(clamp_sync_offset_ms(milliseconds), Ordering::Release);
+}
+
+fn clamp_sync_offset_ms(milliseconds: i64) -> i64 {
+    milliseconds.clamp(-MIPLAY_SYNC_OFFSET_MAX_MILLIS, MIPLAY_SYNC_OFFSET_MAX_MILLIS)
+}
+
+pub fn miplay_sync_offset_millis() -> i64 {
+    MIPLAY_SYNC_OFFSET_MILLIS.load(Ordering::Acquire)
+}
+
+fn miplay_sync_offset_micros() -> i64 {
+    miplay_sync_offset_millis().saturating_mul(1_000)
+}
 
 struct AacPlayer {
     decoder: AacDecoder,
@@ -2633,9 +2690,7 @@ fn spawn_external_audio_output(
                         && let Some(server_now) = presentation_clock.synchronized_server_now_micros()
                         && let Some(mut schedule_error) = usable_presentation_schedule_error_micros(
                             front_pts,
-                            presentation_clock
-                                .presentation_offset_micros
-                                .load(Ordering::Acquire),
+                            presentation_clock.effective_presentation_offset_micros(),
                             server_now,
                             host_output_latency_millis,
                         )
@@ -2951,6 +3006,10 @@ struct AndroidMiPlayAudioCallback {
     endpoint_latency_initialized: bool,
     latency_refresh_countdown: u32,
     timed_playback_started: bool,
+    /// Calibration value already reflected in the running schedule. A live
+    /// change (the user moving the sync slider while casting) is allowed to
+    /// re-anchor once; ordinary clock wobble never hard-drops audio.
+    applied_sync_offset_millis: i64,
 }
 
 #[cfg(target_os = "android")]
@@ -3026,18 +3085,28 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
             && let Some(mut schedule_error) = usable_presentation_schedule_error_micros(
                 front_pts,
                 self.presentation_clock
-                    .presentation_offset_micros
-                    .load(Ordering::Acquire),
+                    .effective_presentation_offset_micros(),
                 server_now,
                 self.endpoint_latency_millis,
             ) {
             synchronization_mode = "sender_clock";
+            // A calibration change is a deliberate user action: honour it even
+            // while audio is running so the sync slider can be tuned by ear
+            // without restarting the cast. Ordinary clock wobble never drops
+            // mid-stream PCM because that produces audible clicks.
+            let calibration_millis = miplay_sync_offset_millis();
+            let calibration_changed = calibration_millis != self.applied_sync_offset_millis;
+            self.applied_sync_offset_millis = calibration_millis;
             // Align an already-late stream before the first audible frame, but
             // never splice PCM at an arbitrary waveform position once playback
             // is running. Stable playback catches clock drift through the
             // continuous rate controller below; hard drops here produce clicks
             // even when Android's output track itself has no underruns.
-            if should_hard_drop_late_frames(self.timed_playback_started, schedule_error, false) {
+            if should_hard_drop_late_frames(
+                self.timed_playback_started,
+                schedule_error,
+                calibration_changed,
+            ) {
                 let late_frames = ((-schedule_error) * MIPLAY_SOURCE_SAMPLE_RATE as f64
                     / 1_000_000.0)
                     .floor() as usize;
@@ -3109,6 +3178,7 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
                 "output_callback_frames": callback_frames,
                 "output_sample_rate": output_sample_rate,
                 "synchronization_mode": synchronization_mode,
+                "sync_offset_ms": miplay_sync_offset_millis(),
             }));
         }
         observe_queue(
@@ -3227,6 +3297,7 @@ fn open_android_miplay_stream(
         endpoint_latency_initialized: false,
         latency_refresh_countdown: 0,
         timed_playback_started: false,
+        applied_sync_offset_millis: miplay_sync_offset_millis(),
     };
     let mut stream = AudioStreamBuilder::default()
         .set_usage(Usage::Media)
@@ -3401,9 +3472,7 @@ where
                 && let Some(server_now) = presentation_clock.synchronized_server_now_micros()
                 && let Some(mut schedule_error) = usable_presentation_schedule_error_micros(
                     front_pts,
-                    presentation_clock
-                        .presentation_offset_micros
-                        .load(Ordering::Acquire),
+                    presentation_clock.effective_presentation_offset_micros(),
                     server_now,
                     endpoint_latency_millis,
                 ) {
@@ -3698,7 +3767,8 @@ mod tests {
         audio_codec_diagnostic_event, decode_timer_sample, extend_wrapping_counter, fit_clock_line,
         is_adts, normalized_output_latency_millis, parse_late_drop_millis, parse_rtp_packet,
         parse_timer_server, pes_private_data_iv, pes_pts_micros, presentation_schedule_error_micros,
-        rtp_payload, should_hard_drop_late_frames, smooth_clock_model, synchronized_buffer_frames,
+        clamp_sync_offset_ms, queue_latency_millis, rtp_payload, should_hard_drop_late_frames,
+        smooth_clock_model, synchronized_buffer_frames,
         trimmed_clock_offset, try_parse_rtsp_message, usable_presentation_schedule_error_micros,
         validate_miplay_sample_rate, video_latency_request,
     };
@@ -3960,13 +4030,38 @@ mod tests {
     }
 
     #[test]
+    fn sync_offset_shifts_the_queue_window_and_stays_within_buffer_budget() {
+        assert_eq!(queue_latency_millis(20.0, 0), 780.0);
+        assert_eq!(queue_latency_millis(20.0, 200), 980.0);
+        // Negative calibration must not cut the queue below the minimum.
+        assert_eq!(queue_latency_millis(20.0, -200), 650.0);
+        assert_eq!(queue_latency_millis(20.0, i64::MAX), 2_150.0);
+        assert_eq!(queue_latency_millis(250.0, -1_000), 650.0);
+    }
+
+    #[test]
+    fn sync_offset_clamps_to_one_second_each_way() {
+        assert_eq!(clamp_sync_offset_ms(0), 0);
+        assert_eq!(clamp_sync_offset_ms(480), 480);
+        assert_eq!(clamp_sync_offset_ms(-480), -480);
+        assert_eq!(clamp_sync_offset_ms(2_000), 1_000);
+        assert_eq!(clamp_sync_offset_ms(-2_000), -1_000);
+    }
+
+    #[test]
     fn impossible_sender_clock_schedule_falls_back_to_the_buffer_window() {
         assert_eq!(
             usable_presentation_schedule_error_micros(1_000_000.0, 800_000, 1_000_000, 0.0),
             Some(800_000.0)
         );
+        // A +1 s calibration on top of the 800 ms group delay is still a
+        // legitimate wait, so the old 1.5 s bound must not reject it.
         assert_eq!(
             usable_presentation_schedule_error_micros(1_000_000.0, 2_000_000, 1_000_000, 0.0),
+            Some(2_000_000.0)
+        );
+        assert_eq!(
+            usable_presentation_schedule_error_micros(1_000_000.0, 2_500_000, 1_000_000, 0.0),
             None
         );
         assert_eq!(

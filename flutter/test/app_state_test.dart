@@ -46,6 +46,25 @@ void main() {
     expect(settings.autoWakeEnabled, isFalse);
   });
 
+  test('解析妙播同步微调，缺省为 0', () {
+    final settings = AppSettings.fromMap(const {
+      'schemaVersion': 8,
+      'miPlaySyncOffsetMs': -120,
+    });
+
+    expect(settings.miPlaySyncOffsetMs, -120);
+    expect(AppSettings.fromMap(const {}).miPlaySyncOffsetMs, 0);
+  });
+
+  test('同步微调参与相等性/copyWith', () {
+    const base = AppSettings();
+    final shifted = base.copyWith(miPlaySyncOffsetMs: 60);
+    expect(shifted.miPlaySyncOffsetMs, 60);
+    expect(shifted == base, isFalse);
+    expect(shifted == base.copyWith(miPlaySyncOffsetMs: 60), isTrue);
+    expect(shifted.hashCode, base.copyWith(miPlaySyncOffsetMs: 60).hashCode);
+  });
+
   test('旧家庭屏标识按原兼容规则转换为音响', () {
     expect(
       MiPlayDeviceIdentity.parse('display_speaker'),

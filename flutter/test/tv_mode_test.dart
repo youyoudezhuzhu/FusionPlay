@@ -7,12 +7,18 @@ import 'package:fusionplay_android_flutter/models/app_state.dart';
 import 'package:fusionplay_android_flutter/theme/fusion_theme.dart';
 import 'package:fusionplay_android_flutter/ui/remote_focus.dart';
 
-AppState _state({bool isTelevision = false, bool advancedEffects = false}) =>
-    AppState(
+AppState _state({
+  bool isTelevision = false,
+  bool advancedEffects = false,
+  String? receiverName,
+}) => AppState(
       initialized: true,
       receiverName: '客厅 FusionPlay',
       isTelevision: isTelevision,
-      settings: AppSettings(advancedEffectsEnabled: advancedEffects),
+      settings: AppSettings(
+        advancedEffectsEnabled: advancedEffects,
+        receiverName: receiverName,
+      ),
       playback: const PlaybackSnapshot(
         title: 'Track',
         artist: 'Artist',
@@ -186,7 +192,7 @@ void main() {
     await _pumpHome(
       tester,
       controller: controller,
-      state: _state(isTelevision: true),
+      state: _state(isTelevision: true, receiverName: '客厅 FusionPlay'),
     );
     await _openSettings(tester);
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'settings-miplay');
@@ -203,7 +209,14 @@ void main() {
     await tester.pumpAndSettle();
     final field = tester.widget<TextField>(find.byType(TextField));
     expect(field.focusNode?.hasPrimaryFocus, isTrue);
-    expect(field.controller?.selection.isCollapsed, isTrue);
+    // Editing starts with the whole current name selected so a remote can
+    // replace or delete it without first moving a cursor inside the IME.
+    expect(field.controller?.selection.baseOffset, 0);
+    expect(
+      field.controller?.selection.extentOffset,
+      field.controller?.text.length,
+    );
+    expect(field.controller?.text, isNotEmpty);
 
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
@@ -221,6 +234,76 @@ void main() {
     expect(focused, isNotNull);
     expect(focused?.debugLabel, isNot('settings-name'));
     expect(focused?.debugLabel, isNot('settings-name-edit'));
+  });
+
+  testWidgets('TV 名称编辑下键进入操作按钮，右移后可恢复默认名称', (tester) async {
+    await _pumpHome(
+      tester,
+      controller: controller,
+      state: _state(isTelevision: true, receiverName: '客厅 FusionPlay'),
+    );
+    await _openSettings(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('edit-name')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      isNotEmpty,
+    );
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    // Down must reach the editor actions (取消/恢复默认/应用), not skip them
+    // for the MiPlay switch.
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      isNot('settings-miplay'),
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byType(TextField))
+          .focusNode
+          ?.hasPrimaryFocus,
+      isFalse,
+    );
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      isEmpty,
+    );
+  });
+
+  testWidgets('设置页焦点框保持白色', (tester) async {
+    await _pumpHome(
+      tester,
+      controller: controller,
+      state: _state(isTelevision: true),
+    );
+    await _openSettings(tester);
+    final sheet = find.byKey(const ValueKey('settings-sheet'));
+    var frames = tester.widgetList<RemoteFocusFrame>(
+      find.descendant(of: sheet, matching: find.byType(RemoteFocusFrame)),
+    );
+    expect(frames, isNotEmpty);
+    for (final frame in frames) {
+      expect(frame.borderColor, Colors.white);
+    }
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('edit-name')));
+    await tester.pumpAndSettle();
+    frames = tester.widgetList<RemoteFocusFrame>(
+      find.descendant(of: sheet, matching: find.byType(RemoteFocusFrame)),
+    );
+    for (final frame in frames) {
+      expect(frame.borderColor, Colors.white);
+    }
   });
 
   testWidgets('进入设置不弹键盘/不选文本；点击编辑后才请求输入法', (tester) async {

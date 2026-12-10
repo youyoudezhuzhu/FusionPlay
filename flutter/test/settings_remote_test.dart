@@ -340,4 +340,109 @@ void main() {
     expect(settingsRect.bottom, lessThanOrEqualTo(600));
     expect(settingsRect.right, lessThanOrEqualTo(1200));
   });
+
+  testWidgets('妙播同步微调：方向键按 20ms 步进并提交', (tester) async {
+    final initial = FocusNode(debugLabel: 'settings-miplay-test');
+    addTearDown(initial.dispose);
+    final commits = <int>[];
+    tester.view.physicalSize = const Size(480, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: SettingsView(
+            state: const AppState(initialized: true),
+            initialFocusNode: initial,
+            onClose: () {},
+            onReceiverName: (_) {},
+            onStartup: (_) {},
+            onAutoWake: (_) {},
+            onAdvancedEffects: (_) {},
+            onMiPlay: (_) {},
+            onMiPlayIdentity: (_) {},
+            onMiPlaySyncOffset: commits.add,
+            onAirPlay: (_) {},
+            onDlna: (_) {},
+            onExportLogs: () async {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('多房间同步微调'), findsOneWidget);
+    expect(find.text('0 ms'), findsOneWidget);
+
+    final sync = FocusManager.instance.rootScope.descendants.singleWhere(
+      (node) => node.debugLabel == 'settings-miplay-sync',
+    );
+    sync.requestFocus();
+    await tester.pump();
+    expect(sync.hasPrimaryFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(commits, [20]);
+    expect(find.text('+20 ms'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(commits, [20, 0, -20]);
+    expect(find.text('−20 ms'), findsOneWidget);
+
+    // D-pad chain: MiPlay ↓ lands on the calibration bar, ↓ continues to
+    // AirPlay. The bar itself only consumes ←/→ for fine-tuning.
+    initial.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus, same(sync));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus, isNot(same(sync)));
+  });
+
+  testWidgets('妙播关闭时同步微调不可聚焦', (tester) async {
+    final initial = FocusNode(debugLabel: 'settings-miplay-test');
+    addTearDown(initial.dispose);
+    tester.view.physicalSize = const Size(480, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: NoSplash.splashFactory),
+        home: Scaffold(
+          body: SettingsView(
+            state: const AppState(
+              initialized: true,
+              settings: AppSettings(miPlayEnabled: false),
+            ),
+            initialFocusNode: initial,
+            onClose: () {},
+            onReceiverName: (_) {},
+            onStartup: (_) {},
+            onAutoWake: (_) {},
+            onAdvancedEffects: (_) {},
+            onMiPlay: (_) {},
+            onMiPlayIdentity: (_) {},
+            onMiPlaySyncOffset: (_) {},
+            onAirPlay: (_) {},
+            onDlna: (_) {},
+            onExportLogs: () async {},
+          ),
+        ),
+      ),
+    );
+    final sync = FocusManager.instance.rootScope.descendants.singleWhere(
+      (node) => node.debugLabel == 'settings-miplay-sync',
+    );
+    expect(sync.canRequestFocus, isFalse);
+  });
 }

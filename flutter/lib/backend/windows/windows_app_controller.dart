@@ -411,6 +411,12 @@ class WindowsAppController extends FusionPlayController {
       );
 
   @override
+  Future<void> setMiPlaySyncOffsetMs(int milliseconds) => _sendCommand(
+    'setMiPlaySyncOffsetMs',
+    fields: <String, Object?>{'value': milliseconds},
+  );
+
+  @override
   Future<void> playback(PlaybackCommand command) => _sendCommand(
     'playback',
     // The NDJSON envelope already uses `command` for the command name, so

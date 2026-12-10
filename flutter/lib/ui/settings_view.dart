@@ -10,12 +10,13 @@ import '../models/app_state.dart';
 import '../theme/fusion_theme.dart';
 import 'g2_shape.dart';
 import 'remote_focus.dart';
+import 'rounded_progress_bar.dart';
 import 'update_dialogs.dart';
 import 'vector_icon.dart';
 
 const fusionPlayVersion = String.fromEnvironment(
   'FUSIONPLAY_VERSION',
-  defaultValue: '1.7.17',
+  defaultValue: '1.7.18',
 );
 
 /// Dark frosted-material palette used by the settings panel. The outer
@@ -63,6 +64,7 @@ class SettingsView extends StatefulWidget {
     required this.onAdvancedEffects,
     required this.onMiPlay,
     required this.onMiPlayIdentity,
+    this.onMiPlaySyncOffset,
     required this.onAirPlay,
     required this.onDlna,
     required this.onExportLogs,
@@ -99,6 +101,10 @@ class SettingsView extends StatefulWidget {
   final ValueChanged<bool> onAdvancedEffects;
   final ValueChanged<bool> onMiPlay;
   final ValueChanged<MiPlayDeviceIdentity> onMiPlayIdentity;
+
+  /// Multi-room sync calibration in milliseconds (positive plays later).
+  /// Null keeps the row inert (tests and embedders that do not host MiPlay).
+  final ValueChanged<int>? onMiPlaySyncOffset;
   final ValueChanged<bool> onAirPlay;
   final ValueChanged<bool> onDlna;
   final Future<void> Function() onExportLogs;
@@ -142,6 +148,13 @@ class _SettingsViewState extends State<SettingsView> {
   late final FocusNode _editNameFocus = FocusNode(
     debugLabel: 'settings-name-edit',
   );
+  late final FocusNode _syncFocus = FocusNode(
+    debugLabel: 'settings-miplay-sync',
+  );
+
+  /// Local slider position while the user drags/steppers, so the thumb never
+  /// waits for the host round-trip. Committed on change-end only.
+  int? _syncDraftMs;
   bool _exportingLogs = false;
   bool _checkingUpdate = false;
   bool _downloadingUpdate = false;
@@ -166,6 +179,10 @@ class _SettingsViewState extends State<SettingsView> {
       _savedName = incoming;
       if (!_editingName) _name.text = incoming;
     }
+    if (widget.state.settings.miPlaySyncOffsetMs !=
+        oldWidget.state.settings.miPlaySyncOffsetMs) {
+      _syncDraftMs = null;
+    }
   }
 
   void _refresh() => setState(() {});
@@ -175,6 +192,7 @@ class _SettingsViewState extends State<SettingsView> {
     _name.removeListener(_refresh);
     _name.dispose();
     _editNameFocus.dispose();
+    _syncFocus.dispose();
     if (_ownsNameFocus) _nameFocus.dispose();
     super.dispose();
   }
@@ -232,6 +250,7 @@ class _SettingsViewState extends State<SettingsView> {
                             focusNameOnUp: true,
                             onChanged: widget.onMiPlay,
                           ),
+                          _syncRow(settings),
                           _switchRow(
                             asset: 'assets/airplay-broadcast.svg',
                             title: 'AirPlay',
@@ -404,6 +423,7 @@ class _SettingsViewState extends State<SettingsView> {
   }) => RemoteFocusFrame(
     enabled: enabled && onTap != null,
     onActivate: onTap,
+    borderColor: Colors.white,
     shape: const G2ContinuousBorder(radius: _GlassStyle.rowRadius),
     child: InkWell(
       key: key,
@@ -564,7 +584,10 @@ class _SettingsViewState extends State<SettingsView> {
             onKeyEvent: (_, event) {
               if (event is KeyDownEvent &&
                   event.logicalKey == LogicalKeyboardKey.arrowDown) {
-                _miPlayFocus.requestFocus();
+                // Move to the first editor action (取消/恢复默认/应用) instead
+                // of skipping them: on a TV remote this is the only way to
+                // reach 恢复默认, which clears a custom name.
+                FocusScope.of(context).nextFocus();
                 return KeyEventResult.handled;
               }
               return KeyEventResult.ignored;
@@ -714,7 +737,12 @@ class _SettingsViewState extends State<SettingsView> {
 
   void _beginNameEdit() {
     _name.text = _savedName;
-    _name.selection = TextSelection.collapsed(offset: _name.text.length);
+    // Select the current name so a TV remote can replace or delete it without
+    // first moving a cursor inside the IME.
+    _name.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _name.text.length,
+    );
     setState(() => _editingName = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _nameFocus.requestFocus();
@@ -753,6 +781,7 @@ class _SettingsViewState extends State<SettingsView> {
   }) => RemoteFocusFrame(
     enabled: active,
     onActivate: onPressed,
+    borderColor: Colors.white,
     shape: const G2ContinuousBorder(radius: 999),
     child: AnimatedContainer(
       duration: MediaQuery.maybeOf(context)?.disableAnimations ?? false
@@ -809,6 +838,7 @@ class _SettingsViewState extends State<SettingsView> {
       child: RemoteFocusFrame(
         enabled: enabled,
         onActivate: () => widget.onMiPlayIdentity(identity),
+        borderColor: Colors.white,
         shape: const G2ContinuousBorder(radius: 14),
         child: InkWell(
           onTap: enabled ? () => widget.onMiPlayIdentity(identity) : null,
@@ -911,6 +941,7 @@ class _SettingsViewState extends State<SettingsView> {
       enabled: enabled,
       focusNode: focusNode,
       onActivate: () => onChanged(!value),
+      borderColor: Colors.white,
       shortcuts: focusNameOnUp
           ? const <ShortcutActivator, Intent>{
               SingleActivator(LogicalKeyboardKey.arrowUp):
@@ -950,6 +981,106 @@ class _SettingsViewState extends State<SettingsView> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // MiPlay multi-room calibration
+  // ------------------------------------------------------------------
+
+  static const int _syncRangeMs = 1000;
+  static const int _syncStepMs = 20;
+
+  int _syncOffsetFor(double normalized) =>
+      (normalized * (_syncRangeMs * 2) - _syncRangeMs).round();
+
+  int _snappedSyncOffset(double normalized) {
+    final raw = _syncOffsetFor(normalized);
+    return ((raw / _syncStepMs).round() * _syncStepMs).clamp(
+      -_syncRangeMs,
+      _syncRangeMs,
+    );
+  }
+
+  String _syncLabel(int milliseconds) {
+    if (milliseconds == 0) return '0 ms';
+    return '${milliseconds > 0 ? '+' : '−'}${milliseconds.abs()} ms';
+  }
+
+  Widget _syncRow(AppSettings settings) {
+    final enabled = !widget.state.busy && settings.miPlayEnabled;
+    final milliseconds = (_syncDraftMs ?? settings.miPlaySyncOffsetMs).clamp(
+      -_syncRangeMs,
+      _syncRangeMs,
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+      // Stretch so the bar spans the row; with `start` it shrink-wraps to zero
+      // width and can neither be dragged nor reached by D-pad traversal.
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '多房间同步微调',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: enabled
+                        ? _GlassStyle.textPrimary
+                        : _GlassStyle.textDisabled,
+                    fontWeight: FusionTypography.semiBoldFontWeight,
+                    fontVariations: FusionTypography.semiBold,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text(
+                _syncLabel(milliseconds),
+                style: TextStyle(
+                  fontSize: 14,
+                  color: enabled
+                      ? _GlassStyle.textSecondary
+                      : _GlassStyle.textDisabled,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          RoundedProgressBar(
+            key: const ValueKey('settings-miplay-sync-bar'),
+            focusNode: _syncFocus,
+            value: (milliseconds + _syncRangeMs) / (_syncRangeMs * 2),
+            enabled: enabled,
+            activeColor: _GlassStyle.accent,
+            inactiveColor: _GlassStyle.switchOffTrack,
+            focusBorderColor: Colors.white,
+            showFocusBorder: true,
+            step: _syncStepMs / (_syncRangeMs * 2),
+            semanticsLabel: '妙播多房间同步微调',
+            semanticsValue: _syncLabel(milliseconds),
+            onChanged: (value) =>
+                setState(() => _syncDraftMs = _syncOffsetFor(value)),
+            onChangeEnd: (value) {
+              final committed = _snappedSyncOffset(value);
+              setState(() => _syncDraftMs = committed);
+              widget.onMiPlaySyncOffset?.call(committed);
+            },
+          ),
+          const Text(
+            '与其它妙播设备（如小爱音箱）一起播放时微调：'
+            'FusionPlay 偏快就向右调大，偏慢就向左调小。',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.35,
+              color: _GlassStyle.textSecondary,
+            ),
+          ),
+        ],
       ),
     );
   }

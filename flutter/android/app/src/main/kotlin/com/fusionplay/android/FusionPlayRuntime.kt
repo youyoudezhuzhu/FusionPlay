@@ -32,6 +32,7 @@ import com.airplayreceiver.desktop.bridge.XiaomiPlaybackMutation
 import com.airplayreceiver.desktop.bridge.XiaomiPlaybackReducer
 import com.airplayreceiver.desktop.bridge.toVolumePercentOrNull
 import com.airplayreceiver.desktop.bridge.toXiaomiMiPlayUserMessage
+import com.airplayreceiver.desktop.nativebridge.FusionPlayNative
 import com.fusionplay.android.media.FusionPlayMediaChannel
 import com.fusionplay.android.media.FusionPlayMediaCommand
 import io.flutter.plugin.common.BinaryMessenger
@@ -104,6 +105,7 @@ class FusionPlayRuntime(
     private var lastDesiredCoreConfiguration: CoreReceiverConfiguration? = null
     private var lastDesiredMiPlayConfiguration: MiPlayReceiverConfiguration? = null
     private var appliedMiPlayConfiguration: MiPlayReceiverConfiguration? = null
+    private var appliedMiPlaySyncOffsetMs: Int? = null
     private var downloadedDlnaArtwork: File? = null
     private var lastPublishedArtwork: Triple<String?, Long?, String?>? = null
     private var lastPublishedMetadata: MediaMetadataProjection? = null
@@ -121,12 +123,16 @@ class FusionPlayRuntime(
             viewModel.awaitInitialized()
             runCatching { bridge.initialize() }
                 .onFailure { reportError("媒体桥初始化失败", it) }
+            applyMiPlaySyncOffset(viewModel.state.value.settings.miPlaySyncOffsetMs)
             observeDesiredReceivers(viewModel.state.value)
         }
         scope.launch {
             viewModel.state.collect { state ->
                 publishState(state)
                 publishMediaSession(state)
+                // Apply before reconciliation so a freshly started receiver
+                // inherits the persisted calibration.
+                applyMiPlaySyncOffset(state.settings.miPlaySyncOffsetMs)
                 observeDesiredReceivers(state)
             }
         }
@@ -274,6 +280,8 @@ class FusionPlayRuntime(
                     "setMiPlayDeviceIdentity" -> viewModel.setMiPlayDeviceIdentity(
                         MiPlayDeviceIdentity.fromPersistedValue(call.string("value")),
                     )
+                    "setMiPlaySyncOffsetMs" ->
+                        viewModel.setMiPlaySyncOffsetMs(call.int("value"))
                     "playback" -> when (call.string("command")) {
                         "previous" -> dispatchPlayback(PlaybackCommand.PREVIOUS_TRACK)
                         "next" -> dispatchPlayback(PlaybackCommand.NEXT_TRACK)
@@ -639,6 +647,16 @@ class FusionPlayRuntime(
                 }
             }
         }
+    }
+
+    /**
+     * Pushes the multi-room calibration into the native SDK's global offset.
+     * It is applied live (no receiver restart); Rust clamps it again.
+     */
+    private fun applyMiPlaySyncOffset(offsetMillis: Int) {
+        if (appliedMiPlaySyncOffsetMs == offsetMillis) return
+        appliedMiPlaySyncOffsetMs = offsetMillis
+        FusionPlayNative.nativeSetMiPlaySyncOffsetMs(offsetMillis)
     }
 
     private suspend fun startMiPlay(
@@ -1291,6 +1309,7 @@ class FusionPlayRuntime(
             "advancedEffectsEnabled" to state.settings.advancedEffectsEnabled,
             "miPlayEnabled" to state.settings.miPlayEnabled,
             "miPlayDeviceIdentity" to state.settings.miPlayDeviceIdentity.persistedValue,
+            "miPlaySyncOffsetMs" to state.settings.miPlaySyncOffsetMs,
             "airPlayEnabled" to state.settings.airPlayEnabled,
             "dlnaEnabled" to state.settings.dlnaEnabled,
         ),

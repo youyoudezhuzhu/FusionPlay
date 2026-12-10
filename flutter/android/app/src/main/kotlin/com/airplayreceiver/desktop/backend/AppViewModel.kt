@@ -382,6 +382,49 @@ class AppViewModel(
         }
     }
 
+    suspend fun setMiPlaySyncOffsetMs(offsetMillis: Int) {
+        awaitInitialized()
+        val previousSettings = _state.value.settings
+        val clamped = offsetMillis.coerceIn(
+            -AppSettings.MAX_MIPLAY_SYNC_OFFSET_MS,
+            AppSettings.MAX_MIPLAY_SYNC_OFFSET_MS,
+        )
+        if (previousSettings.miPlaySyncOffsetMs == clamped) {
+            return
+        }
+
+        // Project the value first: the native calibration is applied live by
+        // the runtime, so the slider must not wait for disk I/O to settle.
+        _state.update { current ->
+            current.copy(
+                settings = current.settings.copy(miPlaySyncOffsetMs = clamped),
+            )
+        }
+        try {
+            // Deliberately not `runBusyAction`: each commit must keep the
+            // slider enabled/focused, otherwise a second arrow press on a TV
+            // remote would navigate instead of fine-tuning.
+            val updated = settingsStore.update { current ->
+                current.copy(miPlaySyncOffsetMs = clamped)
+            }
+            _state.update { it.copy(settings = updated) }
+            appendLog(
+                AppLogLevel.INFO,
+                "MiPlay sync calibration changed to $clamped ms.",
+            )
+        } catch (exception: Exception) {
+            if (exception is CancellationException) throw exception
+            val message = "Unable to update MiPlay sync calibration: " +
+                (exception.message ?: exception::class.java.simpleName)
+            _state.update { it.copy(lastError = message) }
+            appendLog(AppLogLevel.ERROR, message)
+            val persisted = runCatching { settingsStore.load() }
+                .getOrDefault(previousSettings)
+            _state.update { it.copy(settings = persisted) }
+            throw exception
+        }
+    }
+
     suspend fun setReceiverName(name: String) {
         awaitInitialized()
         runBusyAction("Unable to update receiver name") {

@@ -246,6 +246,14 @@ impl AppRuntime {
                 };
                 self.set_air_play_latency_ms(value.min(u64::from(u32::MAX)) as u32)
             }
+            "setMiPlaySyncOffsetMs" => {
+                let Some(value) = command.value.as_ref().and_then(serde_json::Value::as_i64) else {
+                    return CommandOutcome::error("setMiPlaySyncOffsetMs 缺少整数毫秒值");
+                };
+                self.set_miplay_sync_offset_ms(
+                    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                )
+            }
             "playback" => {
                 let action = command.value_string();
                 let outcome = self.with_hosts(|hosts| hosts.playback(&action));
@@ -408,6 +416,29 @@ impl AppRuntime {
             &format!("AirPlay 2 广告延迟已设为 {milliseconds} ms"),
         );
         self.restart_hosts(&settings, &receiver_name)
+    }
+
+    fn set_miplay_sync_offset_ms(&self, milliseconds: i32) -> CommandOutcome {
+        let mut settings = self.settings();
+        settings.mi_play_sync_offset_ms = milliseconds;
+        if let Err(error) = self.store.save(&settings) {
+            let message = format!("保存设置失败：{error:#}");
+            self.ui.log(LogLevel::Error, "host", &message);
+            return CommandOutcome::error(message);
+        }
+        // Live calibration: no receiver restart, the SDK reads the clamped
+        // value on the next scheduled frame. Applied before `apply_settings`
+        // so the UI and the SDK never disagree about the persisted value.
+        fusionplay_miplay_sdk::media::set_miplay_sync_offset_ms(i64::from(
+            settings.mi_play_sync_offset_ms,
+        ));
+        self.state.apply_settings(settings);
+        self.ui.log(
+            LogLevel::Info,
+            "host",
+            &format!("妙播同步校准已设为 {milliseconds} ms"),
+        );
+        CommandOutcome::ok()
     }
 
     fn restart_hosts(&self, settings: &SettingsView, receiver_name: &str) -> CommandOutcome {

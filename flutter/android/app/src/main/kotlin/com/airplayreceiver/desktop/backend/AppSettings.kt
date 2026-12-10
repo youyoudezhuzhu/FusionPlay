@@ -42,6 +42,11 @@ data class AppSettings(
     val miPlayEnabled: Boolean = true,
     val miPlayDeviceIdentity: MiPlayDeviceIdentity =
         MiPlayDeviceIdentity.TELEVISION,
+    /**
+     * 妙播多房间校准：正数表示比发送端时钟晚开始播放，负数表示更早。
+     * 与 Rust SDK 的 MIPLAY_SYNC_OFFSET_MAX_MILLIS 保持一致。
+     */
+    val miPlaySyncOffsetMs: Int = 0,
     val airPlayEnabled: Boolean = true,
     val dlnaEnabled: Boolean = true,
 ) {
@@ -64,6 +69,10 @@ data class AppSettings(
             outputDeviceId = outputDeviceId?.trim()?.takeIf(String::isNotEmpty),
             xiaomiNetworkAdapterId =
                 xiaomiNetworkAdapterId?.trim()?.takeIf(String::isNotEmpty),
+            miPlaySyncOffsetMs = miPlaySyncOffsetMs.coerceIn(
+                -MAX_MIPLAY_SYNC_OFFSET_MS,
+                MAX_MIPLAY_SYNC_OFFSET_MS,
+            ),
         )
     }
 
@@ -71,6 +80,7 @@ data class AppSettings(
         const val OLDEST_SUPPORTED_SCHEMA_VERSION = 1
         const val CURRENT_SCHEMA_VERSION = 8
         const val MAX_RECEIVER_NAME_LENGTH = 63
+        const val MAX_MIPLAY_SYNC_OFFSET_MS = 1_000
     }
 }
 

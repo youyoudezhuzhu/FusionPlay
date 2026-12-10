@@ -20,7 +20,8 @@
 
 ## 2. FusionPlay 现状与已做改动
 
-- **Windows / Android（单设备）**：妙播按发送端 presentation clock 排程（800ms 目标队列减主机输出延迟），提前等待、迟到帧硬丢弃、按发送端时钟微调速率；这是单设备同步，不涉及多设备漂移。
+- **Windows / Android（单设备）**：妙播按发送端 presentation clock 排程（800ms 目标队列减主机输出延迟），提前等待、迟到帧硬丢弃、按发送端时钟微调速率；这是单设备同步，不涉及多设备漂移。Android 只在开场对齐，之后不做连续速率修正。
+- **多房间手动校准（Android/Windows）**：与真实小爱音箱同组播放时，若 FusionPlay 相对发送端时钟固定偏快/偏慢，可用设置里的「多房间同步微调」（±1000ms，20ms 步进，默认 0）修正。该值（`miPlaySyncOffsetMs`）作为进程级偏移同时加在排程目标（`presentation_offset + sync_offset`）和回退缓冲窗口上：正数更晚、负数更早，修改实时生效、不重启接收器；回退窗口不会因此低于 650ms 下限。`audio_synchronization_started` 诊断事件带 `sync_offset_ms`。
 - **fnOS 多输出设备**：每个 ALSA 设备独立 ring（目标填充 120ms、容量 300ms）+ rubato 重采样漂移补偿 + 延迟补偿。参考 4 档模型新增了**分级漂移控制**：
   - 档位按 fnOS 小 ring 实际换算（不是生搬 100/300/600ms）：`|误差| < 5ms` Hold（维持原有连续 P 环，不粗调）/ `≤40ms` Gentle（速率限幅 300ppm）/ `≤100ms` Aggressive（限幅 1000ppm）/ `>100ms` Recover（整帧 prefill/discard 重建 + 重校准）；
   - 阈值与 ppm 可用 `FUSIONPLAY_FNOS_DRIFT_TIERS`（0 关闭回退旧行为）及 `FUSIONPLAY_FNOS_DRIFT_{HOLD,GENTLE,AGGRESSIVE}_MS`、`FUSIONPLAY_FNOS_DRIFT_{GENTLE,AGGRESSIVE}_PPM` 调整；

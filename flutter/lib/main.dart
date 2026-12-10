@@ -731,6 +731,8 @@ class _FusionPlayHomeState extends State<FusionPlayHome> {
                               .setProtocolEnabled('miplay', value),
                           onMiPlayIdentity:
                               widget.controller.setMiPlayDeviceIdentity,
+                          onMiPlaySyncOffset:
+                              widget.controller.setMiPlaySyncOffsetMs,
                           onAirPlay: (value) => widget.controller
                               .setProtocolEnabled('airplay', value),
                           onDlna: (value) => widget.controller
@@ -806,9 +808,14 @@ class _FusionPlayHomeState extends State<FusionPlayHome> {
     final content = CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.escape): _handleBackShortcut,
-        const SingleActivator(LogicalKeyboardKey.browserBack):
-            _handleBackShortcut,
-        const SingleActivator(LogicalKeyboardKey.goBack): _handleBackShortcut,
+        // Android routes the system Back through PopScope below. Binding the
+        // goBack key as well handled one press twice (settings -> menu ->
+        // player), so only non-Android hosts listen for it here.
+        if (!_isAndroid) ...{
+          const SingleActivator(LogicalKeyboardKey.browserBack):
+              _handleBackShortcut,
+          const SingleActivator(LogicalKeyboardKey.goBack): _handleBackShortcut,
+        },
         const SingleActivator(LogicalKeyboardKey.contextMenu):
             _handleMenuShortcut,
       },

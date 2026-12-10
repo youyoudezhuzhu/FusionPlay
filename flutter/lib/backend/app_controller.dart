@@ -28,6 +28,9 @@ abstract class FusionPlayController extends ChangeNotifier {
 
   Future<void> setMiPlayDeviceIdentity(MiPlayDeviceIdentity identity);
 
+  /// 妙播多房间同步校准，毫秒；正数更晚、负数更早。
+  Future<void> setMiPlaySyncOffsetMs(int milliseconds);
+
   Future<void> playback(PlaybackCommand command);
 
   Future<void> seek(int positionMs);

@@ -464,6 +464,11 @@ impl ProtocolHosts {
         fusionplay_miplay_sdk::set_process_pcm_output(Some(
             Arc::clone(&self.engine) as Arc<dyn MiPlayPcmOutput>
         ));
+        // Calibration lives in the SDK as a process-wide value; re-apply the
+        // persisted one in case this is the first receiver of the process.
+        fusionplay_miplay_sdk::media::set_miplay_sync_offset_ms(i64::from(
+            settings.mi_play_sync_offset_ms,
+        ));
         let receiver_config = ReceiverConfig::new(
             receiver_name.to_owned(),
             identity,

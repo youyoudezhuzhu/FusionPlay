@@ -70,6 +70,10 @@ pub struct SettingsView {
     pub mi_play_enabled: bool,
     #[serde(default = "default_miplay_identity")]
     pub mi_play_device_identity: String,
+    /// MiPlay multi-room sync calibration in milliseconds. Positive plays
+    /// later than the sender clock; negative earlier.
+    #[serde(default)]
+    pub mi_play_sync_offset_ms: i32,
     #[serde(default = "default_true")]
     pub air_play_enabled: bool,
     #[serde(default = "default_true")]
@@ -104,6 +108,7 @@ impl Default for SettingsView {
             advanced_effects_enabled: false,
             mi_play_enabled: true,
             mi_play_device_identity: default_miplay_identity(),
+            mi_play_sync_offset_ms: 0,
             air_play_enabled: true,
             dlna_enabled: true,
             air_play_latency_ms: default_air_play_latency_ms(),

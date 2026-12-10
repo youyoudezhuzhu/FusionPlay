@@ -925,6 +925,15 @@ pub extern "system" fn Java_com_airplayreceiver_desktop_nativebridge_FusionPlayN
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_airplayreceiver_desktop_nativebridge_FusionPlayNative_nativeSetMiPlaySyncOffsetMs(
+    _env: JNIEnv,
+    _class: JClass,
+    offset_millis: jint,
+) {
+    fusionplay_miplay_sdk::media::set_miplay_sync_offset_ms(i64::from(offset_millis));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_airplayreceiver_desktop_nativebridge_FusionPlayNative_nativeControlMiPlay(
     mut env: JNIEnv,
     _class: JClass,

@@ -66,6 +66,7 @@ pub fn validate(settings: SettingsView) -> SettingsView {
         advanced_effects_enabled: settings.advanced_effects_enabled,
         mi_play_enabled: settings.mi_play_enabled,
         mi_play_device_identity: normalise_miplay_identity(&settings.mi_play_device_identity),
+        mi_play_sync_offset_ms: clamp_mi_play_sync_offset_ms(settings.mi_play_sync_offset_ms),
         air_play_enabled: settings.air_play_enabled,
         dlna_enabled: settings.dlna_enabled,
         air_play_latency_ms: clamp_air_play_latency_ms(settings.air_play_latency_ms),
@@ -78,6 +79,22 @@ pub fn validate(settings: SettingsView) -> SettingsView {
 pub const MIN_AIR_PLAY_LATENCY_MS: u32 = 250;
 pub const MAX_AIR_PLAY_LATENCY_MS: u32 = 4_000;
 pub const DEFAULT_AIR_PLAY_LATENCY_MS: u32 = 2_000;
+
+/// MiPlay multi-room calibration bounds. The Rust SDK clamps to the same
+/// ±1 s range; a bigger offset is never useful against a real 小爱音箱.
+pub const MAX_MI_PLAY_SYNC_OFFSET_MS: i32 = 1_000;
+
+fn clamp_mi_play_sync_offset_ms(value: i32) -> i32 {
+    let clamped = value.clamp(-MAX_MI_PLAY_SYNC_OFFSET_MS, MAX_MI_PLAY_SYNC_OFFSET_MS);
+    if clamped != value {
+        tracing::warn!(
+            "miPlaySyncOffsetMs={value} 超出范围，已修正为 {clamped}（允许 -{}..={}）",
+            MAX_MI_PLAY_SYNC_OFFSET_MS,
+            MAX_MI_PLAY_SYNC_OFFSET_MS
+        );
+    }
+    clamped
+}
 
 fn clamp_air_play_latency_ms(value: u32) -> u32 {
     let clamped = value.clamp(MIN_AIR_PLAY_LATENCY_MS, MAX_AIR_PLAY_LATENCY_MS);
@@ -387,6 +404,19 @@ mod tests {
         assert!(loaded.mi_play_enabled);
         assert_eq!(loaded.mi_play_device_identity, "television");
         assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn validate_clamps_miplay_sync_offset_to_one_second() {
+        let settings = |offset| SettingsView {
+            mi_play_sync_offset_ms: offset,
+            ..SettingsView::default()
+        };
+        assert_eq!(validate(settings(120)).mi_play_sync_offset_ms, 120);
+        assert_eq!(validate(settings(-240)).mi_play_sync_offset_ms, -240);
+        assert_eq!(validate(settings(2_400)).mi_play_sync_offset_ms, 1_000);
+        assert_eq!(validate(settings(-2_400)).mi_play_sync_offset_ms, -1_000);
+        assert_eq!(SettingsView::default().mi_play_sync_offset_ms, 0);
     }
 
     #[test]

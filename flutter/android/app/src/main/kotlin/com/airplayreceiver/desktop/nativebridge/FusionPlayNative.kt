@@ -89,6 +89,10 @@ object FusionPlayNative : NativeCallback {
     @JvmStatic
     external fun nativeSetMiPlayVolume(percent: Int): Boolean
 
+    /** 多房间同步校准（毫秒，正数更晚、负数更早），对之后的排程立即生效。 */
+    @JvmStatic
+    external fun nativeSetMiPlaySyncOffsetMs(offsetMillis: Int)
+
     @JvmStatic
     external fun nativeControlMiPlay(action: String, positionMs: Long): String
 }

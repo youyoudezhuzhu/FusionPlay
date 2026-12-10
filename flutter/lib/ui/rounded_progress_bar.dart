@@ -21,6 +21,8 @@ class RoundedProgressBar extends StatefulWidget {
     this.revealThumbOnHover = false,
     this.onChangeCancel,
     this.focusBorderColor = Colors.black,
+    this.showFocusBorder = false,
+    this.step = .02,
     this.focusNode,
     this.upFocusNode,
     this.downFocusNode,
@@ -43,6 +45,13 @@ class RoundedProgressBar extends StatefulWidget {
   final bool revealThumbOnHover;
   final VoidCallback? onChangeCancel;
   final Color focusBorderColor;
+
+  /// Draws the focus ring around the bar itself. Standalone settings rows use
+  /// this; the player draws its own ring around a larger control cluster.
+  final bool showFocusBorder;
+
+  /// Normalised amount one arrow-key press moves the value by.
+  final double step;
   final FocusNode? focusNode;
   final FocusNode? upFocusNode;
   final FocusNode? downFocusNode;
@@ -129,7 +138,7 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
       final frame = RemoteFocusFrame(
         enabled: interactionEnabled,
         focusNode: widget.focusNode,
-        showBorder: false,
+        showBorder: widget.showFocusBorder,
         onFocusChange: (value) {
           if (focused != value) setState(() => focused = value);
         },
@@ -137,9 +146,9 @@ class _RoundedProgressBarState extends State<RoundedProgressBar> {
         shape: const G2ContinuousBorder(radius: 20),
         shortcuts: <ShortcutActivator, Intent>{
           const SingleActivator(LogicalKeyboardKey.arrowLeft):
-              const RemoteAdjustIntent(-.02),
+              RemoteAdjustIntent(-widget.step),
           const SingleActivator(LogicalKeyboardKey.arrowRight):
-              const RemoteAdjustIntent(.02),
+              RemoteAdjustIntent(widget.step),
           if (widget.upFocusNode != null)
             const SingleActivator(LogicalKeyboardKey.arrowUp):
                 const DirectionalFocusIntent(TraversalDirection.up),

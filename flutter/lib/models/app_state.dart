@@ -55,6 +55,7 @@ class AppSettings {
     this.advancedEffectsEnabled = false,
     this.miPlayEnabled = true,
     this.miPlayDeviceIdentity = MiPlayDeviceIdentity.television,
+    this.miPlaySyncOffsetMs = 0,
     this.airPlayEnabled = true,
     this.dlnaEnabled = true,
   });
@@ -66,6 +67,9 @@ class AppSettings {
   final bool advancedEffectsEnabled;
   final bool miPlayEnabled;
   final MiPlayDeviceIdentity miPlayDeviceIdentity;
+
+  /// 妙播多房间校准（毫秒）：正数比发送端时钟更晚开始，负数更早。
+  final int miPlaySyncOffsetMs;
   final bool airPlayEnabled;
   final bool dlnaEnabled;
 
@@ -79,6 +83,7 @@ class AppSettings {
     miPlayDeviceIdentity: MiPlayDeviceIdentity.parse(
       map['miPlayDeviceIdentity'],
     ),
+    miPlaySyncOffsetMs: _integer(map['miPlaySyncOffsetMs']) ?? 0,
     airPlayEnabled: map['airPlayEnabled'] as bool? ?? true,
     dlnaEnabled: map['dlnaEnabled'] as bool? ?? true,
   );
@@ -91,6 +96,7 @@ class AppSettings {
     bool? advancedEffectsEnabled,
     bool? miPlayEnabled,
     MiPlayDeviceIdentity? miPlayDeviceIdentity,
+    int? miPlaySyncOffsetMs,
     bool? airPlayEnabled,
     bool? dlnaEnabled,
   }) => AppSettings(
@@ -102,6 +108,7 @@ class AppSettings {
         advancedEffectsEnabled ?? this.advancedEffectsEnabled,
     miPlayEnabled: miPlayEnabled ?? this.miPlayEnabled,
     miPlayDeviceIdentity: miPlayDeviceIdentity ?? this.miPlayDeviceIdentity,
+    miPlaySyncOffsetMs: miPlaySyncOffsetMs ?? this.miPlaySyncOffsetMs,
     airPlayEnabled: airPlayEnabled ?? this.airPlayEnabled,
     dlnaEnabled: dlnaEnabled ?? this.dlnaEnabled,
   );
@@ -117,6 +124,7 @@ class AppSettings {
           advancedEffectsEnabled == other.advancedEffectsEnabled &&
           miPlayEnabled == other.miPlayEnabled &&
           miPlayDeviceIdentity == other.miPlayDeviceIdentity &&
+          miPlaySyncOffsetMs == other.miPlaySyncOffsetMs &&
           airPlayEnabled == other.airPlayEnabled &&
           dlnaEnabled == other.dlnaEnabled;
 
@@ -129,6 +137,7 @@ class AppSettings {
     advancedEffectsEnabled,
     miPlayEnabled,
     miPlayDeviceIdentity,
+    miPlaySyncOffsetMs,
     airPlayEnabled,
     dlnaEnabled,
   );

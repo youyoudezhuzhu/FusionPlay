@@ -156,8 +156,8 @@ flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none 
 9. 从同一提交打单个 `vX.Y.Z` 标签并推送
 
 ```sh
-git tag v1.7.17
-git push origin v1.7.17
+git tag v1.7.18
+git push origin v1.7.18
 ```
 
 `release.yml` 会构建：Android 通用 APK（32/64 位）、Windows x64 EXE、Windows 便携 ZIP、飞牛 x64 FPK、飞牛 ARM64 FPK；

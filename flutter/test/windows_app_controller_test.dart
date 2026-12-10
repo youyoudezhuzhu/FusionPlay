@@ -225,6 +225,13 @@ void main() {
       expect(command['command'], 'setMiPlayDeviceIdentity');
       expect(command['value'], 'tablet');
 
+      command = await _roundTrip(
+        fake,
+        () => controller.setMiPlaySyncOffsetMs(-80),
+      );
+      expect(command['command'], 'setMiPlaySyncOffsetMs');
+      expect(command['value'], -80);
+
       command = await _roundTrip(fake, () => controller.seek(42500));
       expect(command['command'], 'seek');
       expect(command['positionMs'], 42500);

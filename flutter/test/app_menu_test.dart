@@ -377,6 +377,26 @@ void main() {
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'player-menu');
   });
 
+  testWidgets('Android 不经 goBack 键处理返回，避免一次按键连关两层', (tester) async {
+    Set<LogicalKeyboardKey> backTriggers() => tester
+        .widgetList<CallbackShortcuts>(find.byType(CallbackShortcuts))
+        .expand((widget) => widget.bindings.keys.whereType<SingleActivator>())
+        .map((activator) => activator.trigger)
+        .toSet();
+
+    await _pumpHome(tester, controller: controller, isAndroid: true);
+    var triggers = backTriggers();
+    expect(triggers, contains(LogicalKeyboardKey.escape));
+    // Android delivers the system Back through PopScope. Binding the goBack
+    // key as well made one press close settings *and* the menu.
+    expect(triggers, isNot(contains(LogicalKeyboardKey.goBack)));
+
+    // Non-Android hosts keep the key-based path.
+    await _pumpHome(tester, controller: controller, isAndroid: false);
+    triggers = backTriggers();
+    expect(triggers, contains(LogicalKeyboardKey.goBack));
+  });
+
   testWidgets('设置标题使用官方 PinnedHeaderSliver，内容从标题下滚过', (tester) async {
     await _pumpHome(tester, controller: controller, advancedEffects: true);
     await _openMenu(tester);
